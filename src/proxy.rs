@@ -1,7 +1,7 @@
 //! Newline-delimited JSON-RPC pumps between the MCP client (our stdio) and the
 //! child MCP server. Order on the server → client path: validate → redact → compact → forward.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ use crate::metrics::{
 };
 
 const MAX_PENDING: usize = 4096;
+const MAX_EXPIRED: usize = 4096;
+const MAX_ID_BYTES: usize = 1024;
 const OUT_QUEUE_SLOTS: usize = 256;
 const OVERSIZED_HEAD_BYTES: usize = 4096;
 const DEFAULT_MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -85,7 +87,25 @@ struct Pending {
     id: Value,
     method: String,
     tool_name: Option<String>,
+    is_continuation: bool,
     started_at: Instant,
+}
+
+/// Compact metadata kept after TTL expiry so late responses still undergo
+/// `tools/list` filtering and `tools/call` compaction.
+struct ExpiredMeta {
+    id: Value,
+    method: String,
+    tool_name: Option<String>,
+    is_continuation: bool,
+}
+
+struct ResponseContext {
+    id: Value,
+    method: String,
+    tool_name: Option<String>,
+    is_continuation: bool,
+    started_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,9 +114,12 @@ enum PendingError {
     Full,
 }
 
-/// Bounded `id -> request` map with TTL expiration and duplicate-ID rejection.
+/// Bounded `id -> request` map with TTL expiration, duplicate-ID rejection,
+/// and bounded expired metadata retention for late response handling.
 struct PendingMap {
     entries: HashMap<String, Pending>,
+    expired: HashMap<String, ExpiredMeta>,
+    expired_order: VecDeque<String>,
     ttl: Duration,
 }
 
@@ -104,15 +127,48 @@ impl PendingMap {
     fn new(ttl: Duration) -> Self {
         Self {
             entries: HashMap::new(),
+            expired: HashMap::new(),
+            expired_order: VecDeque::new(),
             ttl,
         }
     }
 
+    fn record_expired(&mut self, key: String, pending: Pending) {
+        if self.expired.contains_key(&key) {
+            self.expired.remove(&key);
+        }
+        while self.expired.len() >= MAX_EXPIRED {
+            let Some(oldest) = self.expired_order.pop_front() else {
+                break;
+            };
+            self.expired.remove(&oldest);
+        }
+        self.expired.insert(
+            key.clone(),
+            ExpiredMeta {
+                id: pending.id,
+                method: pending.method,
+                tool_name: pending.tool_name,
+                is_continuation: pending.is_continuation,
+            },
+        );
+        self.expired_order.push_back(key);
+    }
+
     fn prune_expired(&mut self, now: Instant) -> usize {
-        let before = self.entries.len();
-        self.entries
-            .retain(|_, p| now.saturating_duration_since(p.started_at) < self.ttl);
-        before - self.entries.len()
+        let stale_keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.started_at) >= self.ttl)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = stale_keys.len();
+        for key in stale_keys {
+            if let Some(pending) = self.entries.remove(&key) {
+                self.record_expired(key, pending);
+            }
+        }
+        count
     }
 
     fn insert(&mut self, key: String, pending: Pending) -> std::result::Result<(), PendingError> {
@@ -126,16 +182,48 @@ impl PendingMap {
         if self.entries.len() >= MAX_PENDING {
             return Err(PendingError::Full);
         }
+        self.expired.remove(&key);
         self.entries.insert(key, pending);
         Ok(())
     }
 
+    #[cfg(test)]
     fn remove(&mut self, key: &str) -> Option<Pending> {
         let expired = self.prune_expired(Instant::now());
         if expired > 0 {
             warn!("expired {expired} stale pending request(s)");
         }
         self.entries.remove(key)
+    }
+
+    fn take_response_context(&mut self, key: &str) -> Option<ResponseContext> {
+        let expired = self.prune_expired(Instant::now());
+        if expired > 0 {
+            warn!("expired {expired} stale pending request(s)");
+        }
+        if let Some(p) = self.entries.remove(key) {
+            return Some(ResponseContext {
+                id: p.id,
+                method: p.method,
+                tool_name: p.tool_name,
+                is_continuation: p.is_continuation,
+                started_at: Some(p.started_at),
+            });
+        }
+        if let Some(m) = self.expired.remove(key) {
+            warn!(
+                "received late `{}` response for expired request id {key}; applying policy",
+                m.method
+            );
+            return Some(ResponseContext {
+                id: m.id,
+                method: m.method,
+                tool_name: m.tool_name,
+                is_continuation: m.is_continuation,
+                started_at: None,
+            });
+        }
+        None
     }
 
     fn drain_all(&mut self) -> Vec<Pending> {
@@ -145,6 +233,7 @@ impl PendingMap {
 
 struct Shared {
     firewall: Firewall,
+    redactor: Redactor,
     telemetry: Telemetry,
     pending: Mutex<PendingMap>,
 }
@@ -160,6 +249,23 @@ impl Shared {
 
     fn pending(&self) -> MutexGuard<'_, PendingMap> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record_event(&self, mut ev: CallEvent) {
+        if let Some((redacted, _)) = self.redactor.redact_str(&ev.method) {
+            ev.method = redacted;
+        }
+        if let Some(tool) = ev.tool.as_deref() {
+            if let Some((redacted, _)) = self.redactor.redact_str(tool) {
+                ev.tool = Some(redacted);
+            }
+        }
+        if let Some(note) = ev.note.as_deref() {
+            if let Some((redacted, _)) = self.redactor.redact_str(note) {
+                ev.note = Some(redacted);
+            }
+        }
+        self.telemetry.record_event(ev);
     }
 }
 
@@ -244,6 +350,7 @@ impl Proxy {
 
         let shared = Arc::new(Shared {
             firewall,
+            redactor,
             telemetry,
             pending: Mutex::new(PendingMap::new(pending_ttl)),
         });
@@ -259,7 +366,6 @@ impl Proxy {
         ));
         let mut downstream_task = tokio::spawn(downstream(
             Arc::clone(&shared),
-            redactor,
             compactor,
             server_out,
             out,
@@ -375,7 +481,17 @@ where
                 match out.send(reply).await {
                     Ok(()) => {}
                     Err(OutQueueError::Oversized) => {
-                        error!("dropped client oversized-error reply exceeding max_queue_bytes");
+                        error!(
+                            "client oversized-error reply exceeded max_queue_bytes; closing session"
+                        );
+                        let fallback = error_response(
+                            None,
+                            OVERSIZED_CODE,
+                            "mcpdiet: response exceeded max_queue_bytes; closing session",
+                        );
+                        let _ = out.send(fallback).await;
+                        server_in.shutdown().await.ok();
+                        return Ok(());
                     }
                     Err(OutQueueError::Closed) => return Ok(()),
                 }
@@ -393,7 +509,15 @@ where
                 match out.send(reply).await {
                     Ok(()) => {}
                     Err(OutQueueError::Oversized) => {
-                        error!("dropped client reply exceeding max_queue_bytes");
+                        error!("client reply exceeded max_queue_bytes; closing session");
+                        let fallback = error_response(
+                            None,
+                            OVERSIZED_CODE,
+                            "mcpdiet: response exceeded max_queue_bytes; closing session",
+                        );
+                        let _ = out.send(fallback).await;
+                        server_in.shutdown().await.ok();
+                        return Ok(());
                     }
                     Err(OutQueueError::Closed) => return Ok(()),
                 }
@@ -497,7 +621,26 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
         ));
     }
 
+    let id_key = id.to_string();
+    if id_key.len() > MAX_ID_BYTES {
+        warn!(
+            "rejected client request with oversized id ({} bytes)",
+            id_key.len()
+        );
+        return ClientAction::Reply(error_response(
+            None,
+            INVALID_REQUEST,
+            "mcpdiet: request id exceeds max length",
+        ));
+    }
+
     shared.metrics().requests += 1;
+
+    let is_continuation = method == "tools/list"
+        && msg
+            .pointer("/params/cursor")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.is_empty());
 
     let tool_name = if method == "tools/call" {
         let Some(name) = msg
@@ -527,7 +670,7 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
             if !shared.dry_run() {
                 warn!("blocked tools/call `{name}`: {reason}");
                 let reply = blocked_response(id, name, &reason);
-                shared.telemetry.record_event(CallEvent {
+                shared.record_event(CallEvent {
                     id: 0,
                     ts_ms: now_ms(),
                     method: method.to_owned(),
@@ -550,7 +693,7 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
                 return ClientAction::Reply(reply);
             }
             info!("dry-run: would block tools/call `{name}`: {reason}");
-            shared.telemetry.record_event(CallEvent {
+            shared.record_event(CallEvent {
                 id: 0,
                 ts_ms: now_ms(),
                 method: method.to_owned(),
@@ -577,9 +720,10 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
         id: id.clone(),
         method: method.to_owned(),
         tool_name: tool_name.map(str::to_owned),
+        is_continuation,
         started_at: Instant::now(),
     };
-    match shared.pending().insert(id.to_string(), pending) {
+    match shared.pending().insert(id_key, pending) {
         Ok(()) => ClientAction::Forward,
         Err(PendingError::Duplicate) => {
             warn!("rejected duplicate pending request id {id}");
@@ -608,7 +752,6 @@ enum ServerAction {
 
 async fn downstream<R: AsyncRead + Unpin>(
     shared: Arc<Shared>,
-    redactor: Redactor,
     mut compactor: Compactor,
     server_out: R,
     out: OutQueue,
@@ -625,7 +768,11 @@ async fn downstream<R: AsyncRead + Unpin>(
                 );
                 shared.metrics().oversized += 1;
                 if let Some(id) = extract_id_from_prefix(&head) {
-                    if shared.pending().remove(&id.to_string()).is_some() {
+                    if shared
+                        .pending()
+                        .take_response_context(&id.to_string())
+                        .is_some()
+                    {
                         let err = error_response(
                             Some(&id),
                             OVERSIZED_CODE,
@@ -654,8 +801,7 @@ async fn downstream<R: AsyncRead + Unpin>(
         if line.is_empty() {
             continue;
         }
-        let (msg, response_id) = match process_server_line(&shared, &redactor, &mut compactor, line)
-        {
+        let (msg, response_id) = match process_server_line(&shared, &mut compactor, line) {
             ServerAction::ForwardOriginal { id } => (line.to_vec(), id),
             ServerAction::ForwardRewritten { bytes, id } => (bytes, id),
             ServerAction::Drop => continue,
@@ -687,12 +833,7 @@ async fn downstream<R: AsyncRead + Unpin>(
 
 /// Validates JSON-RPC 2.0 from server, runs redaction (preserving protocol fields),
 /// then compacts/spills. Never forwards non-JSON or invalid JSON-RPC to stdout.
-fn process_server_line(
-    shared: &Shared,
-    redactor: &Redactor,
-    compactor: &mut Compactor,
-    line: &[u8],
-) -> ServerAction {
+fn process_server_line(shared: &Shared, compactor: &mut Compactor, line: &[u8]) -> ServerAction {
     let Ok(mut msg) = serde_json::from_slice::<Value>(line) else {
         warn!(
             "dropped non-JSON server stdout line ({} bytes); redirected diagnostic to stderr",
@@ -710,24 +851,35 @@ fn process_server_line(
     }
 
     let before = estimate_tokens(line);
-    let pending = match (msg.get("method"), msg.get("id")) {
-        (None, Some(id)) => shared.pending().remove(&id.to_string()),
+    let ctx = match (msg.get("method"), msg.get("id")) {
+        (None, Some(id)) => shared.pending().take_response_context(&id.to_string()),
         _ => None,
     };
-    let response_id = pending
+    let response_id = ctx
         .as_ref()
-        .map(|p| p.id.clone())
+        .map(|c| c.id.clone())
         .or_else(|| msg.get("id").filter(|v| is_valid_request_id(v)).cloned());
-    let method = pending.as_ref().map_or("-", |p| p.method.as_str());
+    let looks_like_tools_list = msg
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .is_some();
+    let method = match ctx.as_ref() {
+        Some(c) => c.method.as_str(),
+        None if looks_like_tools_list => "tools/list",
+        None => "-",
+    };
+    let is_continuation = ctx.as_ref().is_some_and(|c| c.is_continuation);
 
-    let redactions = redactor.redact_jsonrpc_message(&mut msg);
+    let redactions = shared
+        .redactor
+        .redact_jsonrpc_message_for_method(&mut msg, method);
     let mut changed = redactions > 0;
     let mut schema = Vec::new();
     let mut hidden = Vec::new();
     let mut stats = CompactStats::default();
     let mut before_preview = None;
     let mut after_preview = None;
-    let tool_opt = pending.as_ref().and_then(|p| p.tool_name.clone());
+    let tool_opt = ctx.as_ref().and_then(|c| c.tool_name.clone());
     match (method, tool_opt.as_deref()) {
         ("tools/list", _) => {
             (schema, hidden) = inspect_tools_list(&shared.firewall, &mut msg);
@@ -767,9 +919,8 @@ fn process_server_line(
         );
     }
 
-    let latency_ms = pending
-        .as_ref()
-        .map(|p| u64::try_from(p.started_at.elapsed().as_millis()).unwrap_or(u64::MAX));
+    let elapsed = ctx.as_ref().and_then(|c| c.started_at.map(|t| t.elapsed()));
+    let latency_ms = elapsed.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let schema_count = schema.len();
     let schema_tokens: u64 = schema.iter().map(|(_, t)| *t).sum();
     let hidden_summary = if hidden.is_empty() {
@@ -779,28 +930,23 @@ fn process_server_line(
     };
 
     let mut m = shared.metrics();
-    m.responses += u64::from(pending.is_some());
+    m.responses += u64::from(ctx.as_ref().is_some_and(|c| c.started_at.is_some()));
     m.tokens_before += before;
     m.tokens_after += after;
     m.redactions += redactions as u64;
     m.spills += stats.spilled;
     m.minified += stats.minified;
     if method == "tools/list" {
-        m.record_schema_entries(schema);
+        m.record_schema_entries(schema, !is_continuation);
         m.record_hidden_tools(hidden);
     }
-    if let Some(Pending {
-        tool_name: Some(tool),
-        started_at,
-        ..
-    }) = &pending
-    {
-        m.record_tool(tool, before, after, started_at.elapsed());
+    if let (Some(tool), Some(dur)) = (tool_opt.as_deref(), elapsed) {
+        m.record_tool(tool, before, after, dur);
     }
     drop(m);
 
     if method == "tools/list" {
-        shared.telemetry.record_event(CallEvent {
+        shared.record_event(CallEvent {
             id: 0,
             ts_ms: now_ms(),
             method: method.to_owned(),
@@ -830,7 +976,7 @@ fn process_server_line(
         } else {
             EventKind::Call
         };
-        shared.telemetry.record_event(CallEvent {
+        shared.record_event(CallEvent {
             id: 0,
             ts_ms: now_ms(),
             method: method.to_owned(),
@@ -971,8 +1117,19 @@ fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
                 if !is_valid_request_id(&val) {
                     return None;
                 }
+                let next_pos = pos + de.byte_offset();
+                // Numeric IDs at EOF could be truncated (e.g. `123` from `12345`):
+                // require a real JSON delimiter after a number.
+                if val.is_number()
+                    && !matches!(
+                        bytes.get(next_pos).copied(),
+                        Some(b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                    )
+                {
+                    return None;
+                }
                 found_id = Some(val);
-                pos += de.byte_offset();
+                pos = next_pos;
                 expect_key = false;
                 continue;
             }
@@ -1226,6 +1383,7 @@ mod tests {
         };
         Shared {
             firewall: Firewall::new(&cfg).expect("firewall"),
+            redactor: Redactor::new(&RedactConfig::default()).expect("redactor"),
             telemetry: Telemetry::new(dry_run),
             pending: Mutex::new(PendingMap::new(Duration::from_secs(60))),
         }
@@ -1305,14 +1463,13 @@ mod tests {
     #[test]
     fn non_json_server_stdout_is_dropped() {
         let s = shared(&[], false);
-        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let mut compactor = Compactor::new(CompactConfig::default(), false);
         assert!(matches!(
-            process_server_line(&s, &redactor, &mut compactor, b"console.log('oops')"),
+            process_server_line(&s, &mut compactor, b"console.log('oops')"),
             ServerAction::Drop
         ));
         assert!(matches!(
-            process_server_line(&s, &redactor, &mut compactor, br#"{"not":"jsonrpc"}"#),
+            process_server_line(&s, &mut compactor, br#"{"not":"jsonrpc"}"#),
             ServerAction::Drop
         ));
     }
@@ -1320,7 +1477,6 @@ mod tests {
     #[test]
     fn tools_list_measures_schema_and_hides_denied() {
         let s = shared(&["secret_*"], false);
-        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let mut compactor = Compactor::new(CompactConfig::default(), false);
         assert!(matches!(
             process_client_line(&s, br#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#),
@@ -1328,7 +1484,7 @@ mod tests {
         ));
         let resp = br#"{"jsonrpc":"2.0","id":"a","result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}},{"name":"secret_dump"}]}}"#;
         let ServerAction::ForwardRewritten { bytes: out, .. } =
-            process_server_line(&s, &redactor, &mut compactor, resp)
+            process_server_line(&s, &mut compactor, resp)
         else {
             panic!("expected rewritten response");
         };
@@ -1342,11 +1498,10 @@ mod tests {
     #[test]
     fn unchanged_response_is_forwarded_verbatim() {
         let s = shared(&[], false);
-        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let mut compactor = Compactor::new(CompactConfig::default(), false);
         let resp = br#"{"jsonrpc":"2.0", "id":1, "result":{}}"#;
         assert!(matches!(
-            process_server_line(&s, &redactor, &mut compactor, resp),
+            process_server_line(&s, &mut compactor, resp),
             ServerAction::ForwardOriginal { .. }
         ));
     }
@@ -1363,6 +1518,7 @@ mod tests {
                         id: json!(i),
                         method: "m".into(),
                         tool_name: None,
+                        is_continuation: false,
                         started_at: now,
                     },
                 ),
@@ -1376,6 +1532,7 @@ mod tests {
                     id: json!("overflow"),
                     method: "m".into(),
                     tool_name: None,
+                    is_continuation: false,
                     started_at: now,
                 },
             ),
@@ -1389,6 +1546,7 @@ mod tests {
                     id: json!("fresh"),
                     method: "m".into(),
                     tool_name: None,
+                    is_continuation: false,
                     started_at: now + Duration::from_secs(11),
                 },
             ),
@@ -1445,6 +1603,105 @@ mod tests {
             extract_id_from_prefix(br#"{"jsonrpc":"2.0","result":{"huge":"..."#),
             None
         );
+        // Numeric ID at EOF without delimiter may be truncated (e.g. `123` from `12345`).
+        assert_eq!(extract_id_from_prefix(br#"{"id":123"#), None);
+        assert_eq!(extract_id_from_prefix(br#"{"id":123,"#), Some(json!(123)));
+        assert_eq!(extract_id_from_prefix(br#"{"id":123}"#), Some(json!(123)));
+    }
+
+    #[test]
+    fn late_tools_list_after_ttl_still_hides_denied_tools() {
+        let s = shared(&["delete_*"], false);
+        s.pending().ttl = Duration::from_millis(1);
+        let old = Instant::now() - Duration::from_secs(5);
+        assert_eq!(
+            s.pending().insert(
+                "77".into(),
+                Pending {
+                    id: json!(77),
+                    method: "tools/list".into(),
+                    tool_name: None,
+                    is_continuation: false,
+                    started_at: old,
+                },
+            ),
+            Ok(())
+        );
+        // Trigger TTL expiration before response arrives.
+        assert_eq!(s.pending().prune_expired(Instant::now()), 1);
+        assert!(s.pending().entries.is_empty());
+
+        let mut compactor = Compactor::new(CompactConfig::default(), false);
+        let resp = br#"{"jsonrpc":"2.0","id":77,"result":{"tools":[{"name":"echo"},{"name":"delete_all"}]}}"#;
+        let ServerAction::ForwardRewritten { bytes: out, .. } =
+            process_server_line(&s, &mut compactor, resp)
+        else {
+            panic!("late tools/list must still filter denied tools");
+        };
+        let v: Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(v["result"]["tools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(v["result"]["tools"][0]["name"], "echo");
+        assert!(s.metrics().hidden_tools.contains("delete_all"));
+    }
+
+    #[tokio::test]
+    async fn upstream_oversized_local_reply_shuts_down_cleanly() {
+        use tokio::io::AsyncReadExt;
+        let s = Arc::new(shared(&[], false));
+        // Tiny queue forces Err(OutQueueError::Oversized) on local blocked reply.
+        let (out, mut rx) = OutQueue::new(64);
+        let (mut client_tx, client_rx) = tokio::io::duplex(1024);
+        let (server_tx, mut server_rx) = tokio::io::duplex(1024);
+
+        let blocked = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#;
+        // Use a valid-length id that still makes the local error reply exceed 64 bytes.
+        client_tx.write_all(blocked).await.expect("write");
+        client_tx.write_all(b"\n").await.expect("nl");
+        drop(client_tx);
+
+        // Configure deny so process_client_line produces a local reply > 64 bytes.
+        let s_deny = Arc::new(shared(&["echo"], false));
+        let _ = s;
+        upstream(s_deny, client_rx, server_tx, out, 4096)
+            .await
+            .expect("upstream exits cleanly");
+        assert!(rx.try_recv().is_err(), "oversized local reply must not fit");
+        let mut buf = [0u8; 64];
+        let n = server_rx.read(&mut buf).await.expect("read server_rx");
+        assert_eq!(
+            n, 0,
+            "server stdin must be shut down on oversized local reply"
+        );
+    }
+
+    #[test]
+    fn call_event_metadata_is_redacted_before_storage() {
+        let s = shared(&[], false);
+        let secret = concat!("gh", "p_", "0123456789abcdefghijklmnopqrstuvwxyz");
+        s.record_event(CallEvent {
+            id: 0,
+            ts_ms: 1,
+            method: "tools/call".into(),
+            tool: Some(format!("tool-{secret}")),
+            kind: EventKind::Call,
+            compacted: false,
+            blocked: false,
+            redacted: false,
+            schema: false,
+            tokens_before: 1,
+            tokens_after: 1,
+            latency_ms: Some(1),
+            spills: 0,
+            minified: 0,
+            redactions: 0,
+            note: Some(format!("leak {secret}")),
+            before_preview: None,
+            after_preview: None,
+        });
+        let snap = s.telemetry.snapshot();
+        let ev = &snap.events[0];
+        assert!(ev.tool.as_deref().is_some_and(|t| !t.contains(secret)));
+        assert!(ev.note.as_deref().is_some_and(|n| !n.contains(secret)));
     }
 
     #[test]
@@ -1464,7 +1721,6 @@ mod tests {
     #[tokio::test]
     async fn error_drain_continues_when_one_id_exceeds_queue_bytes() {
         let s = Arc::new(shared(&[], false));
-        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let compactor = Compactor::new(CompactConfig::default(), false);
         let (out, mut rx) = OutQueue::new(256);
 
@@ -1477,6 +1733,7 @@ mod tests {
                     id: huge_id.clone(),
                     method: "tools/call".into(),
                     tool_name: None,
+                    is_continuation: false,
                     started_at: now,
                 },
             )
@@ -1488,6 +1745,7 @@ mod tests {
                     id: json!(2),
                     method: "tools/call".into(),
                     tool_name: None,
+                    is_continuation: false,
                     started_at: now,
                 },
             )
@@ -1507,7 +1765,7 @@ mod tests {
             .expect("write");
         drop(server_tx);
 
-        downstream(Arc::clone(&s), redactor, compactor, server_rx, out, 4096)
+        downstream(Arc::clone(&s), compactor, server_rx, out, 4096)
             .await
             .expect("downstream ok");
 
@@ -1522,7 +1780,6 @@ mod tests {
     #[tokio::test]
     async fn out_queue_oversized_fails_current_and_remaining_pending_requests() {
         let s = Arc::new(shared(&[], false));
-        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let compactor = Compactor::new(CompactConfig::default(), false);
         let (out, mut rx) = OutQueue::new(256);
 
@@ -1534,6 +1791,7 @@ mod tests {
                     id: json!(1),
                     method: "tools/call".into(),
                     tool_name: None,
+                    is_continuation: false,
                     started_at: now,
                 },
             )
@@ -1545,6 +1803,7 @@ mod tests {
                     id: json!(2),
                     method: "tools/call".into(),
                     tool_name: None,
+                    is_continuation: false,
                     started_at: now,
                 },
             )
@@ -1564,7 +1823,7 @@ mod tests {
             .expect("write");
         drop(server_tx);
 
-        downstream(Arc::clone(&s), redactor, compactor, server_rx, out, 4096)
+        downstream(Arc::clone(&s), compactor, server_rx, out, 4096)
             .await
             .expect("downstream ok");
 
@@ -1602,6 +1861,7 @@ mod tests {
                     id: json!("stale"),
                     method: "m".into(),
                     tool_name: None,
+                    is_continuation: false,
                     started_at: old,
                 },
             ),
@@ -1616,7 +1876,6 @@ mod tests {
         use crate::metrics::{MAX_TRACKED_NAMES, OTHER_NAME};
 
         let s = shared(&[], false);
-        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let mut compactor = Compactor::new(CompactConfig::default(), false);
 
         let tools: Vec<Value> = (0..(MAX_TRACKED_NAMES + 10))
@@ -1624,7 +1883,7 @@ mod tests {
             .collect();
         process_client_line(&s, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let list_resp = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}).to_string();
-        let _ = process_server_line(&s, &redactor, &mut compactor, list_resp.as_bytes());
+        let _ = process_server_line(&s, &mut compactor, list_resp.as_bytes());
         let other_before = s.metrics().schema[OTHER_NAME];
         assert!(other_before > 0);
 
@@ -1634,7 +1893,7 @@ mod tests {
         );
         let call_resp =
             br#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}]}}"#;
-        let _ = process_server_line(&s, &redactor, &mut compactor, call_resp);
+        let _ = process_server_line(&s, &mut compactor, call_resp);
         assert_eq!(s.metrics().schema.get(OTHER_NAME), Some(&other_before));
     }
 }

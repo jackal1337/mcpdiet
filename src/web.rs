@@ -126,6 +126,13 @@ struct AppState {
 
 /// Validates loopback/remote-token policy and binds the TCP listener.
 pub async fn bind(addr: SocketAddr, cfg: &DashboardConfig) -> Result<TcpListener> {
+    #[cfg(not(unix))]
+    if cfg.allow_remote || cfg.has_token() {
+        bail!(
+            "dashboard token auth / remote mode requires Unix `/dev/urandom` \
+             for CSPRNG SSE tickets"
+        );
+    }
     if cfg.allow_remote && !cfg.has_token() {
         bail!(
             "refusing to start dashboard with `dashboard.allow_remote = true` \
@@ -136,6 +143,12 @@ pub async fn bind(addr: SocketAddr, cfg: &DashboardConfig) -> Result<TcpListener
         bail!(
             "refusing to bind dashboard to non-loopback address {addr}; \
              set `dashboard.allow_remote = true` and `dashboard.token` in config to override"
+        );
+    }
+    if cfg.allow_remote {
+        tracing::warn!(
+            "dashboard.allow_remote = true: dashboard serves plain HTTP without TLS; \
+             place it behind a TLS reverse proxy, SSH tunnel, or Tailscale"
         );
     }
     TcpListener::bind(addr)
@@ -227,11 +240,12 @@ async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -
             return next.run(req).await;
         }
     }
-    if req.uri().path() == "/api/events"
-        && let Some(ticket) = extract_query_param(&req, "ticket")
-        && state.tickets.consume(&ticket)
-    {
-        return next.run(req).await;
+    if req.uri().path() == "/api/events" {
+        if let Some(ticket) = extract_query_param(&req, "ticket") {
+            if state.tickets.consume(&ticket) {
+                return next.run(req).await;
+            }
+        }
     }
     (
         StatusCode::UNAUTHORIZED,

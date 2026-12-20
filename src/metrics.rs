@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 
 pub const MAX_EVENTS: usize = 200;
 pub const MAX_PREVIEW_CHARS: usize = 2000;
+pub const MAX_NOTE_CHARS: usize = 512;
 pub const MAX_TRACKED_NAMES: usize = 500;
 pub const MAX_NAME_CHARS: usize = 128;
 pub const OTHER_NAME: &str = "<other>";
@@ -170,9 +171,15 @@ impl Metrics {
         }
     }
 
-    pub fn record_schema_entries(&mut self, entries: impl IntoIterator<Item = (String, u64)>) {
-        // Reset `<other>` bucket on each fresh `tools/list` snapshot so repeated lists don't double-count.
-        self.schema.remove(OTHER_NAME);
+    pub fn record_schema_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = (String, u64)>,
+        reset_other: bool,
+    ) {
+        // Only reset `<other>` on a fresh (non-continuation) `tools/list` snapshot.
+        if reset_other {
+            self.schema.remove(OTHER_NAME);
+        }
         for (name, tokens) in entries {
             self.record_schema(&name, tokens);
         }
@@ -197,6 +204,9 @@ impl Metrics {
     pub fn push_event(&mut self, mut event: CallEvent) -> CallEvent {
         self.next_event_id += 1;
         event.id = self.next_event_id;
+        event.method = truncate_name(&event.method);
+        event.tool = event.tool.map(|t| truncate_name(&t));
+        event.note = event.note.map(|n| truncate_preview(&n, MAX_NOTE_CHARS));
         if self.events.len() >= MAX_EVENTS {
             self.events.pop_front();
         }
@@ -472,5 +482,63 @@ mod tests {
         assert_eq!(m2.tools[OTHER_NAME].tokens_before, 250);
         assert_eq!(m2.schema.len(), MAX_TRACKED_NAMES + 1);
         assert_eq!(m2.schema[OTHER_NAME], 500);
+    }
+
+    #[test]
+    fn push_event_truncates_metadata_utf8_safely() {
+        let mut m = Metrics::default();
+        let ev = m.push_event(CallEvent {
+            id: 0,
+            ts_ms: 1,
+            method: "ě".repeat(MAX_NAME_CHARS + 20),
+            tool: Some("š".repeat(MAX_NAME_CHARS + 30)),
+            kind: EventKind::Call,
+            compacted: false,
+            blocked: false,
+            redacted: false,
+            schema: false,
+            tokens_before: 1,
+            tokens_after: 1,
+            latency_ms: Some(1),
+            spills: 0,
+            minified: 0,
+            redactions: 0,
+            note: Some("č".repeat(MAX_NOTE_CHARS + 40)),
+            before_preview: None,
+            after_preview: None,
+        });
+        assert_eq!(ev.method.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(
+            ev.tool.as_deref().map(|s| s.chars().count()),
+            Some(MAX_NAME_CHARS)
+        );
+        assert!(
+            ev.note
+                .as_deref()
+                .is_some_and(|n| n.ends_with("… [truncated]"))
+        );
+        assert!(
+            ev.note
+                .as_deref()
+                .is_some_and(|n| n.chars().count() < MAX_NOTE_CHARS + 20)
+        );
+    }
+
+    #[test]
+    fn paginated_tools_list_preserves_other_bucket() {
+        let mut m = Metrics::default();
+        let page1: Vec<(String, u64)> = (0..(MAX_TRACKED_NAMES + 2))
+            .map(|i| (format!("t_{i:04}"), 10))
+            .collect();
+        m.record_schema_entries(page1, true);
+        assert_eq!(m.schema.get(OTHER_NAME), Some(&20));
+
+        // Continuation page accumulates into `<other>` instead of resetting it.
+        m.record_schema_entries(vec![("extra_page2".to_owned(), 15)], false);
+        assert_eq!(m.schema.get(OTHER_NAME), Some(&35));
+
+        // Fresh non-continuation page resets `<other>`.
+        m.record_schema_entries(vec![("t_0001".to_owned(), 12)], true);
+        assert!(!m.schema.contains_key(OTHER_NAME));
     }
 }

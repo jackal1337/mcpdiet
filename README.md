@@ -56,7 +56,7 @@ token = "replace-with-a-long-random-secret"
 When `dashboard.token` is configured:
 - `GET /api/stats` and `POST /api/sse-ticket` require `Authorization: Bearer <token>` or `X-Mcpdiet-Token: <token>` (constant-time verified). Raw tokens are never accepted in query strings.
 - Because native browser `EventSource` cannot send custom headers, clients call `POST /api/sse-ticket` to mint a short-lived (30 s), single-use 32-byte hex ticket from `/dev/urandom` (max 256 active tickets) and connect to `GET /api/events?ticket=<ticket>`.
-- Opening `http://<host>:4199/?token=<token>` in a browser reads the token into memory and immediately strips it from the address bar via `history.replaceState`.
+- **TLS required for remote access:** v0.1 serves **plain HTTP** only and logs a warning when `allow_remote = true`. Never send the reusable token over untrusted plain HTTP — terminate TLS in front of it (reverse proxy, SSH tunnel, or Tailscale), then open `https://<host>/?token=<token>`. The browser reads the token into memory and immediately strips it from the address bar via `history.replaceState`.
 - On default loopback without `dashboard.token`, `/api/events` streams without a ticket.
 
 ## Security model & pipeline

@@ -3,7 +3,7 @@
 //! Callers must run secret redaction *before* `compact_result`, so spilled files
 //! never contain secrets.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use crate::metrics::estimate_tokens;
 
 const DEFAULT_MAX_SPILL_BYTES: u64 = 128 * 1024 * 1024;
 const DEFAULT_MAX_SPILL_FILES: usize = 1000;
+const SESSION_LOCK_FILE: &str = ".session.lock";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -85,6 +86,8 @@ pub struct Compactor {
     base_dir: PathBuf,
     session_dir: PathBuf,
     dir_ready: bool,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    session_lock: Option<fs::File>,
     seq: u64,
     spilled_files: VecDeque<SpilledFile>,
     spilled_bytes: u64,
@@ -111,6 +114,7 @@ impl Compactor {
             base_dir,
             session_dir,
             dir_ready: false,
+            session_lock: None,
             seq: 0,
             spilled_files: VecDeque::new(),
             spilled_bytes: 0,
@@ -133,6 +137,7 @@ impl Compactor {
         else {
             return stats;
         };
+        let mut current_response_spills: HashSet<PathBuf> = HashSet::new();
         for item in items {
             if item.get("type").and_then(Value::as_str) != Some("text") {
                 continue;
@@ -164,10 +169,11 @@ impl Compactor {
                 continue;
             }
             if !dry_run {
-                if let Err(e) = self.write_spill(&path, text) {
+                if let Err(e) = self.write_spill(&path, text, &current_response_spills) {
                     warn!("spill to {} failed, forwarding inline: {e}", path.display());
                     continue;
                 }
+                current_response_spills.insert(path);
             }
             *text = replacement;
             stats.spilled += 1;
@@ -192,7 +198,12 @@ impl Compactor {
             .join(format!("{:04}-{tool}.{ext}", self.seq))
     }
 
-    fn write_spill(&mut self, path: &Path, text: &str) -> io::Result<()> {
+    fn write_spill(
+        &mut self,
+        path: &Path,
+        text: &str,
+        protected: &HashSet<PathBuf>,
+    ) -> io::Result<()> {
         let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
         if self.cfg.max_spill_files == 0 || len > self.cfg.max_spill_bytes {
             return Err(io::Error::other(format!(
@@ -204,13 +215,14 @@ impl Compactor {
         if !self.dir_ready {
             ensure_private_dir(&self.base_dir)?;
             ensure_private_dir(&self.session_dir)?;
+            self.session_lock = acquire_session_lock(&self.session_dir)?;
             self.dir_ready = true;
         } else {
             verify_private_dir(&self.base_dir)?;
             verify_private_dir(&self.session_dir)?;
         }
 
-        self.evict_for(len)?;
+        self.evict_for(len, protected)?;
         let id = write_private_file(path, text.as_bytes())?;
         self.spilled_files.push_back(SpilledFile {
             path: path.to_path_buf(),
@@ -238,7 +250,13 @@ impl Compactor {
             if !dir_name.to_str().is_some_and(is_spill_session_dir_name) {
                 continue;
             }
+            if path == self.session_dir {
+                continue;
+            }
             if verify_private_dir(&path).is_err() {
+                continue;
+            }
+            if is_session_dir_live(&path) {
                 continue;
             }
             let Ok(sub_entries) = fs::read_dir(&path) else {
@@ -279,22 +297,32 @@ impl Compactor {
             self.spilled_bytes = self.spilled_bytes.saturating_add(entry.size);
             self.spilled_files.push_back(entry);
         }
-        if let Err(e) = self.evict_for(0) {
+        if let Err(e) = self.evict_for(0, &HashSet::new()) {
             warn!("startup spill quota cleanup incomplete: {e}");
         }
     }
 
-    fn evict_for(&mut self, incoming_bytes: u64) -> io::Result<()> {
+    fn evict_for(&mut self, incoming_bytes: u64, protected: &HashSet<PathBuf>) -> io::Result<()> {
         let mut retained: Vec<SpilledFile> = Vec::new();
         let need_file_slot = incoming_bytes > 0;
-        while (self.spilled_bytes.saturating_add(incoming_bytes) > self.cfg.max_spill_bytes
-            || if need_file_slot {
-                self.spilled_files.len() >= self.cfg.max_spill_files
+        while {
+            let total_files = self.spilled_files.len().saturating_add(retained.len());
+            let over_bytes =
+                self.spilled_bytes.saturating_add(incoming_bytes) > self.cfg.max_spill_bytes;
+            let over_files = if need_file_slot {
+                total_files >= self.cfg.max_spill_files
             } else {
-                self.spilled_files.len() > self.cfg.max_spill_files
-            })
-            && let Some(entry) = self.spilled_files.pop_front()
-        {
+                total_files > self.cfg.max_spill_files
+            };
+            over_bytes || over_files
+        } {
+            let Some(entry) = self.spilled_files.pop_front() else {
+                break;
+            };
+            if protected.contains(&entry.path) {
+                retained.push(entry);
+                continue;
+            }
             if !entry
                 .path
                 .file_name()
@@ -312,6 +340,15 @@ impl Compactor {
                 if let Err(e) = verify_private_dir(parent) {
                     warn!(
                         "refusing to evict spill {} from insecure session dir {}: {e}",
+                        entry.path.display(),
+                        parent.display()
+                    );
+                    self.spilled_bytes = self.spilled_bytes.saturating_sub(entry.size);
+                    continue;
+                }
+                if parent != self.session_dir.as_path() && is_session_dir_live(parent) {
+                    warn!(
+                        "refusing to evict spill {} from active session dir {}",
                         entry.path.display(),
                         parent.display()
                     );
@@ -523,6 +560,76 @@ fn current_euid() -> u32 {
     }
     // SAFETY: POSIX `geteuid()` has no preconditions and cannot fail.
     unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn try_flock_exclusive(file: &fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // Standard `LOCK_EX | LOCK_NB` on Unix (Linux/macOS/BSD).
+    const LOCK_EX_NB: i32 = 2 | 4;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+    unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) == 0 }
+}
+
+#[cfg(unix)]
+fn acquire_session_lock(session_dir: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = session_dir.join(SESSION_LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    if !try_flock_exclusive(&file) {
+        return Err(io::Error::new(
+            ErrorKind::WouldBlock,
+            format!("failed to lock session dir {}", session_dir.display()),
+        ));
+    }
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn acquire_session_lock(_session_dir: &Path) -> io::Result<Option<fs::File>> {
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn is_session_dir_live(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let lock_path = dir.join(SESSION_LOCK_FILE);
+    let meta = match fs::symlink_metadata(&lock_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return true;
+    }
+    if meta.uid() != current_euid() {
+        return true;
+    }
+    let Ok(file) = fs::File::open(&lock_path) else {
+        return true;
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return true;
+    };
+    if fd_meta.uid() != current_euid() || fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino()
+    {
+        return true;
+    }
+    // If we cannot grab the exclusive lock, another live process holds it.
+    !try_flock_exclusive(&file)
+}
+
+#[cfg(not(unix))]
+fn is_session_dir_live(_dir: &Path) -> bool {
+    false
 }
 
 /// Ensures `path` exists as a private (`0700`, non-symlink, owned by current euid) directory.
@@ -1069,7 +1176,7 @@ mod tests {
 
         // Make directory read-only so `remove_file` fails with EACCES.
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
-        let res = c.evict_for(200);
+        let res = c.evict_for(200, &HashSet::new());
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).expect("restore 0700");
 
         assert!(
@@ -1140,6 +1247,175 @@ mod tests {
         assert!(target.exists(), "symlink target must remain intact");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_large_items_in_one_response_protect_current_spills() {
+        let dir = temp_dir("protect-current");
+        let mut c = Compactor::new(
+            CompactConfig {
+                spill_threshold_tokens: 50,
+                head_chars: 20,
+                tail_chars: 10,
+                spill_dir: Some(dir.clone()),
+                max_spill_bytes: 5000,
+                max_spill_files: 1,
+                ..CompactConfig::default()
+            },
+            false,
+        );
+
+        let a = "A".repeat(1000);
+        let b = "B".repeat(1000);
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [
+                    {"type": "text", "text": a},
+                    {"type": "text", "text": b}
+                ]
+            }
+        });
+        let stats = c.compact_result(&mut msg, "multi", false);
+        assert_eq!(stats.spilled, 1);
+        let first_text = msg["result"]["content"][0]["text"]
+            .as_str()
+            .expect("first text");
+        let second_text = msg["result"]["content"][1]["text"]
+            .as_str()
+            .expect("second text");
+        let first_path = spill_path(first_text);
+        assert!(first_path.exists(), "first spill must remain on disk");
+        assert_eq!(second_text, b, "second item must stay inline");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eviction_counts_retained_files_and_deletes_removable_entries() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+        let base = temp_dir("retained-len");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .expect("base");
+        let ro_dir = base.join("1700000000-1234-000000001");
+        let rw_dir = base.join("1700000000-1234-000000002");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ro_dir)
+            .expect("ro");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&rw_dir)
+            .expect("rw");
+
+        let mk = |path: &Path| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .expect("create");
+            f.write_all(&[b'q'; 100]).expect("write");
+        };
+        let f_ro = ro_dir.join("0001-a.txt");
+        let f_rw1 = rw_dir.join("0002-b.txt");
+        let f_rw2 = rw_dir.join("0003-c.txt");
+        mk(&f_ro);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        mk(&f_rw1);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        mk(&f_rw2);
+
+        let mut c = Compactor::new(
+            CompactConfig {
+                spill_dir: Some(base.clone()),
+                max_spill_bytes: 1000,
+                max_spill_files: 10,
+                ..CompactConfig::default()
+            },
+            false,
+        );
+        assert_eq!(c.spilled_files.len(), 3);
+        c.cfg.max_spill_files = 2;
+
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+        let res = c.evict_for(0, &HashSet::new());
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+        assert!(
+            res.is_ok(),
+            "evicting removable entry should satisfy max_spill_files=2: {res:?}"
+        );
+        assert!(f_ro.exists(), "unremovable file remains");
+        assert!(!f_rw1.exists(), "removable oldest entry must be evicted");
+        assert!(f_rw2.exists(), "newest entry remains");
+        assert_eq!(c.spilled_files.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_session_lock_prevents_cross_process_eviction() {
+        let base = temp_dir("live-session");
+        let mut c1 = Compactor::new(
+            CompactConfig {
+                spill_threshold_tokens: 50,
+                head_chars: 20,
+                tail_chars: 10,
+                spill_dir: Some(base.clone()),
+                max_spill_bytes: 5000,
+                max_spill_files: 1,
+                ..CompactConfig::default()
+            },
+            false,
+        );
+        let mut m1 = tool_result(&"A".repeat(1000));
+        assert_eq!(c1.compact_result(&mut m1, "one", false).spilled, 1);
+        let p1 = spill_path(text_of(&m1));
+        assert!(p1.exists());
+
+        // Second active compactor on the same spill_dir must NOT touch c1's locked session.
+        let mut c2 = Compactor::new(
+            CompactConfig {
+                spill_threshold_tokens: 50,
+                head_chars: 20,
+                tail_chars: 10,
+                spill_dir: Some(base.clone()),
+                max_spill_bytes: 5000,
+                max_spill_files: 1,
+                ..CompactConfig::default()
+            },
+            false,
+        );
+        assert!(p1.exists(), "c1's live spill must survive c2 startup scan");
+        let mut m2 = tool_result(&"B".repeat(1000));
+        assert_eq!(c2.compact_result(&mut m2, "two", false).spilled, 1);
+        assert!(p1.exists(), "c1's live spill must survive c2 eviction");
+
+        // Once c1 drops (lock released), a new c3 can scan and evict c1's stale spill.
+        drop(c1);
+        let _c3 = Compactor::new(
+            CompactConfig {
+                spill_threshold_tokens: 50,
+                head_chars: 20,
+                tail_chars: 10,
+                spill_dir: Some(base.clone()),
+                max_spill_bytes: 5000,
+                max_spill_files: 0,
+                ..CompactConfig::default()
+            },
+            false,
+        );
+        assert!(!p1.exists(), "stale spill from exited c1 should be evicted");
+
+        drop(c2);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -260,22 +260,37 @@ impl Redactor {
 
     /// Redacts a JSON-RPC message in place while preserving top-level protocol fields
     /// (`jsonrpc`, `id`, `method`). Returns the number of hits.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn redact_jsonrpc_message(&self, v: &mut Value) -> usize {
+        self.redact_jsonrpc_message_for_method(v, "")
+    }
+
+    /// Redacts a JSON-RPC message in place while preserving top-level protocol fields
+    /// (`jsonrpc`, `id`, `method`). For `tools/list` (and any `inputSchema`/`outputSchema`
+    /// object), key-based redaction is skipped so JSON Schema property declarations like
+    /// `properties.password.type` are preserved while regex redaction still scrubs secrets.
+    pub fn redact_jsonrpc_message_for_method(&self, v: &mut Value, method: &str) -> usize {
         let Some(map) = v.as_object_mut() else {
-            return self.redact_value(v);
+            return self.redact_value_inner(v, true);
         };
+        let use_keys = method != "tools/list";
         let mut hits = 0;
         for (key, val) in map.iter_mut() {
             if is_protocol_field(key) {
                 continue;
             }
-            hits += self.redact_entry(key, val);
+            hits += self.redact_entry(key, val, use_keys);
         }
         hits
     }
 
     /// Redacts every string value and sensitive-key entry in place; returns the number of hits.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn redact_value(&self, v: &mut Value) -> usize {
+        self.redact_value_inner(v, true)
+    }
+
+    fn redact_value_inner(&self, v: &mut Value, use_keys: bool) -> usize {
         match v {
             Value::String(s) => {
                 if let Some((redacted, n)) = self.redact_str(s) {
@@ -285,26 +300,32 @@ impl Redactor {
                     0
                 }
             }
-            Value::Array(items) => items.iter_mut().map(|i| self.redact_value(i)).sum(),
+            Value::Array(items) => items
+                .iter_mut()
+                .map(|i| self.redact_value_inner(i, use_keys))
+                .sum(),
             Value::Object(map) => map
                 .iter_mut()
-                .map(|(k, val)| self.redact_entry(k, val))
+                .map(|(k, val)| self.redact_entry(k, val, use_keys))
                 .sum(),
             _ => 0,
         }
     }
 
-    fn redact_entry(&self, key: &str, val: &mut Value) -> usize {
-        if self.redact_keys && is_sensitive_key(key) {
+    fn redact_entry(&self, key: &str, val: &mut Value, use_keys: bool) -> usize {
+        if key == "inputSchema" || key == "outputSchema" {
+            return self.redact_value_inner(val, false);
+        }
+        if use_keys && self.redact_keys && is_sensitive_key(key) {
             return self.redact_sensitive_value(val);
         }
-        self.redact_value(val)
+        self.redact_value_inner(val, use_keys)
     }
 
     fn redact_sensitive_value(&self, val: &mut Value) -> usize {
         match val {
             Value::Null => 0,
-            Value::String(s) if s.is_empty() || s.starts_with("[REDACTED:") => 0,
+            Value::String(s) if s.is_empty() || is_redacted_placeholder(s) => 0,
             Value::String(_) | Value::Number(_) | Value::Bool(_) => {
                 *val = Value::String("[REDACTED:sensitive_key]".to_owned());
                 1
@@ -319,6 +340,24 @@ impl Redactor {
                 .sum(),
         }
     }
+}
+
+fn is_redacted_placeholder(s: &str) -> bool {
+    if matches!(
+        s,
+        "[REDACTED:sensitive_key]" | "[REDACTED:limit_exceeded]" | "[REDACTED:custom]"
+    ) {
+        return true;
+    }
+    let Some(kind) = s
+        .strip_prefix("[REDACTED:")
+        .and_then(|r| r.strip_suffix(']'))
+    else {
+        return false;
+    };
+    BUILTIN_RULES
+        .iter()
+        .any(|(rule_kind, _)| *rule_kind == kind)
 }
 
 fn mask(caps: &Captures, kind: &str) -> String {
@@ -533,5 +572,80 @@ mod tests {
         let input = format!("{}{}", "password=123456 ".repeat(2979), "z".repeat(5000));
         let (out, _) = r.redact_str(&input).expect("hits");
         assert_eq!(out, "[REDACTED:limit_exceeded]");
+    }
+
+    #[test]
+    fn tools_list_preserves_schema_properties_while_redacting_descriptions() {
+        let r = redactor();
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [{
+                    "name": "login",
+                    "description": format!("Auth helper leaking {GH}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "password": {"type": "string", "description": format!("User password {AWS}")}
+                        }
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "token": {"type": "string"}
+                        }
+                    }
+                }]
+            }
+        });
+        let hits = r.redact_jsonrpc_message_for_method(&mut msg, "tools/list");
+        assert_eq!(hits, 2);
+        let tool = &msg["result"]["tools"][0];
+        assert_eq!(
+            tool["inputSchema"]["properties"]["password"]["type"],
+            "string"
+        );
+        assert_eq!(
+            tool["outputSchema"]["properties"]["token"]["type"],
+            "string"
+        );
+        assert!(
+            tool["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("[REDACTED:github_token]") && !s.contains(GH))
+        );
+        assert!(
+            tool["inputSchema"]["properties"]["password"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("[REDACTED:aws_access_key]") && !s.contains(AWS))
+        );
+    }
+
+    #[test]
+    fn sensitive_key_rejects_partial_redacted_prefix_bypass() {
+        let r = redactor();
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "password": format!("[REDACTED:custom] {GH}"),
+                "token": ["[REDACTED:custom] hunter2secret", "[REDACTED:sensitive_key]"],
+                "secret": {
+                    "inner": "[REDACTED:aws_access_key] trailing-secret",
+                    "exact": "[REDACTED:limit_exceeded]"
+                }
+            }
+        });
+        let hits = r.redact_jsonrpc_message_for_method(&mut msg, "tools/call");
+        assert_eq!(hits, 3);
+        assert_eq!(msg["result"]["password"], "[REDACTED:sensitive_key]");
+        assert_eq!(msg["result"]["token"][0], "[REDACTED:sensitive_key]");
+        assert_eq!(msg["result"]["token"][1], "[REDACTED:sensitive_key]");
+        assert_eq!(msg["result"]["secret"]["inner"], "[REDACTED:sensitive_key]");
+        assert_eq!(
+            msg["result"]["secret"]["exact"],
+            "[REDACTED:limit_exceeded]"
+        );
     }
 }
