@@ -188,6 +188,7 @@ pub async fn serve(
 async fn add_security_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -580,6 +581,7 @@ mod tests {
         .await;
         assert!(bearer.starts_with("HTTP/1.1 200 OK"), "{bearer}");
         let lower = bearer.to_ascii_lowercase();
+        assert!(lower.contains("cache-control: no-store"), "{bearer}");
         assert!(
             lower.contains("x-content-type-options: nosniff"),
             "{bearer}"

@@ -91,6 +91,7 @@ fn init_logging() {
 
 async fn run(cli: Cli) -> Result<u8> {
     let cfg = load_config(cli.config.as_deref())?;
+    cfg.proxy.validate()?;
     let telemetry = Telemetry::new(cli.dry_run);
     let (dashboard_shutdown, dashboard_task) = if let Some(addr) = cli.dashboard {
         let listener = web::bind(addr, &cfg.dashboard).await?;

@@ -64,6 +64,21 @@ impl CompactStats {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SpilledFile {
+    path: PathBuf,
+    size: u64,
+    id: FileIdentity,
+}
+
 pub struct Compactor {
     cfg: CompactConfig,
     dry_run: bool,
@@ -71,7 +86,7 @@ pub struct Compactor {
     session_dir: PathBuf,
     dir_ready: bool,
     seq: u64,
-    spilled_files: VecDeque<(PathBuf, u64)>,
+    spilled_files: VecDeque<SpilledFile>,
     spilled_bytes: u64,
 }
 
@@ -196,14 +211,18 @@ impl Compactor {
         }
 
         self.evict_for(len)?;
-        write_private_file(path, text.as_bytes())?;
-        self.spilled_files.push_back((path.to_path_buf(), len));
+        let id = write_private_file(path, text.as_bytes())?;
+        self.spilled_files.push_back(SpilledFile {
+            path: path.to_path_buf(),
+            size: len,
+            id,
+        });
         self.spilled_bytes = self.spilled_bytes.saturating_add(len);
         Ok(())
     }
 
     fn scan_existing_spills(&mut self) {
-        let mut found: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        let mut found: Vec<(SystemTime, SpilledFile)> = Vec::new();
         let Ok(entries) = fs::read_dir(&self.base_dir) else {
             return;
         };
@@ -233,18 +252,32 @@ impl Compactor {
                 if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_file() {
                     continue;
                 }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if sub_meta.uid() != current_euid() {
+                        continue;
+                    }
+                }
                 let file_name = sub.file_name();
                 if !file_name.to_str().is_some_and(is_spill_file_name) {
                     continue;
                 }
                 let mtime = sub_meta.modified().unwrap_or(UNIX_EPOCH);
-                found.push((mtime, sub_path, sub_meta.len()));
+                found.push((
+                    mtime,
+                    SpilledFile {
+                        path: sub_path,
+                        size: sub_meta.len(),
+                        id: file_identity(&sub_meta),
+                    },
+                ));
             }
         }
-        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, path, size) in found {
-            self.spilled_bytes = self.spilled_bytes.saturating_add(size);
-            self.spilled_files.push_back((path, size));
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+        for (_, entry) in found {
+            self.spilled_bytes = self.spilled_bytes.saturating_add(entry.size);
+            self.spilled_files.push_back(entry);
         }
         if let Err(e) = self.evict_for(0) {
             warn!("startup spill quota cleanup incomplete: {e}");
@@ -252,7 +285,7 @@ impl Compactor {
     }
 
     fn evict_for(&mut self, incoming_bytes: u64) -> io::Result<()> {
-        let mut retained: Vec<(PathBuf, u64)> = Vec::new();
+        let mut retained: Vec<SpilledFile> = Vec::new();
         let need_file_slot = incoming_bytes > 0;
         while (self.spilled_bytes.saturating_add(incoming_bytes) > self.cfg.max_spill_bytes
             || if need_file_slot {
@@ -260,30 +293,65 @@ impl Compactor {
             } else {
                 self.spilled_files.len() > self.cfg.max_spill_files
             })
-            && let Some((old_path, old_size)) = self.spilled_files.pop_front()
+            && let Some(entry) = self.spilled_files.pop_front()
         {
-            if !old_path
+            if !entry
+                .path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(is_spill_file_name)
             {
                 warn!(
                     "refusing to evict non-spill filename {}",
-                    old_path.display()
+                    entry.path.display()
                 );
-                retained.push((old_path, old_size));
+                self.spilled_bytes = self.spilled_bytes.saturating_sub(entry.size);
                 continue;
             }
-            match fs::remove_file(&old_path) {
-                Ok(()) => {
-                    self.spilled_bytes = self.spilled_bytes.saturating_sub(old_size);
+            if let Some(parent) = entry.path.parent() {
+                if let Err(e) = verify_private_dir(parent) {
+                    warn!(
+                        "refusing to evict spill {} from insecure session dir {}: {e}",
+                        entry.path.display(),
+                        parent.display()
+                    );
+                    self.spilled_bytes = self.spilled_bytes.saturating_sub(entry.size);
+                    continue;
                 }
+            }
+            let meta = match fs::symlink_metadata(&entry.path) {
+                Ok(m) => m,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.spilled_bytes = self.spilled_bytes.saturating_sub(old_size);
+                    self.spilled_bytes = self.spilled_bytes.saturating_sub(entry.size);
+                    continue;
                 }
                 Err(e) => {
-                    warn!("failed to evict old spill {}: {e}", old_path.display());
-                    retained.push((old_path, old_size));
+                    warn!(
+                        "failed to stat old spill {} before eviction: {e}",
+                        entry.path.display()
+                    );
+                    retained.push(entry);
+                    continue;
+                }
+            };
+            if !matches_spill_identity(&meta, entry.id) {
+                warn!(
+                    "refusing to evict modified or replaced spill {}",
+                    entry.path.display()
+                );
+                self.spilled_bytes = self.spilled_bytes.saturating_sub(entry.size);
+                continue;
+            }
+            match fs::remove_file(&entry.path) {
+                Ok(()) => {
+                    self.spilled_bytes = self.spilled_bytes.saturating_sub(entry.size);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.spilled_bytes = self.spilled_bytes.saturating_sub(entry.size);
+                }
+                Err(e) => {
+                    warn!("failed to evict old spill {}: {e}", entry.path.display());
+                    retained.push(entry);
                 }
             }
         }
@@ -374,12 +442,14 @@ fn strip_json_whitespace(json: &str) -> String {
 
 fn preview(text: &str, head_chars: usize, tail_chars: usize, tokens: u64, path: &Path) -> String {
     let total = text.chars().count();
-    let (head, tail) = if total > head_chars + tail_chars {
+    let (head, tail) = if total > head_chars.saturating_add(tail_chars) {
         (prefix(text, head_chars), suffix(text, tail_chars))
     } else {
         (text, "")
     };
-    let omitted = total - head.chars().count() - tail.chars().count();
+    let omitted = total
+        .saturating_sub(head.chars().count())
+        .saturating_sub(tail.chars().count());
     let mut out = String::with_capacity(head.len() + tail.len() + 200);
     out.push_str(head);
     out.push_str(&format!("\n[… {omitted} chars omitted …]\n"));
@@ -568,7 +638,38 @@ fn verify_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> FileIdentity {
+    FileIdentity {}
+}
+
+fn matches_spill_identity(meta: &fs::Metadata, expected: FileIdentity) -> bool {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_euid() || meta.dev() != expected.dev || meta.ino() != expected.ino
+        {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected;
+    true
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> io::Result<FileIdentity> {
     let mut opts = OpenOptions::new();
     // `create_new` (`O_CREAT | O_EXCL` on Unix) refuses to follow a pre-planted file or symlink.
     opts.write(true).create_new(true);
@@ -578,14 +679,18 @@ fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    let write_res = file.write_all(data).and_then(|()| file.flush());
+    // Use `file.metadata()` (fstat on the open fd) to capture identity without TOCTOU.
+    let res = file
+        .write_all(data)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.metadata())
+        .map(|m| file_identity(&m));
     drop(file);
-    if let Err(e) = write_res {
-        // Remove partial spill file on write/flush failure.
+    if res.is_err() {
+        // Remove partial spill file on write/flush/stat failure.
         let _ = fs::remove_file(path);
-        return Err(e);
     }
-    Ok(())
+    res
 }
 
 #[cfg(test)]
@@ -979,6 +1084,62 @@ mod tests {
         assert!(file.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eviction_refuses_swapped_inode_or_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("evict-identity");
+        let mut c = Compactor::new(
+            CompactConfig {
+                spill_threshold_tokens: 50,
+                head_chars: 20,
+                tail_chars: 10,
+                spill_dir: Some(dir.clone()),
+                max_spill_bytes: 1500,
+                max_spill_files: 1,
+                ..CompactConfig::default()
+            },
+            false,
+        );
+
+        let payload = "A".repeat(1000);
+        let mut m1 = tool_result(&payload);
+        assert_eq!(c.compact_result(&mut m1, "a", false).spilled, 1);
+        let p1 = spill_path(text_of(&m1));
+        assert!(p1.exists());
+
+        // Replace p1 atomically with a distinct file so the kernel assigns a different inode.
+        let replacement = dir.join("replacement-src.txt");
+        fs::write(&replacement, b"replacement-file").expect("write replacement");
+        fs::rename(&replacement, &p1).expect("rename replacement onto p1");
+
+        let mut m2 = tool_result(&payload);
+        assert_eq!(c.compact_result(&mut m2, "b", false).spilled, 1);
+        assert!(p1.exists(), "swapped file must not be deleted");
+        assert_eq!(fs::read(&p1).expect("read p1"), b"replacement-file");
+
+        // Now replace the current spill with a symlink and trigger another eviction.
+        let p2 = spill_path(text_of(&m2));
+        let target = dir.join("keep-target.txt");
+        fs::write(&target, b"target-data").expect("target");
+        fs::remove_file(&p2).expect("remove p2");
+        symlink(&target, &p2).expect("symlink p2");
+
+        let mut m3 = tool_result(&payload);
+        assert_eq!(c.compact_result(&mut m3, "c", false).spilled, 1);
+        assert!(
+            fs::symlink_metadata(&p2)
+                .expect("meta p2")
+                .file_type()
+                .is_symlink(),
+            "symlink must not be deleted"
+        );
+        assert!(target.exists(), "symlink target must remain intact");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

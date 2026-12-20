@@ -25,6 +25,7 @@ const OUT_QUEUE_SLOTS: usize = 256;
 const OVERSIZED_HEAD_BYTES: usize = 4096;
 const DEFAULT_MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_QUEUE_BYTES: usize = 4096;
 const DEFAULT_PENDING_TTL_SECS: u64 = 300;
 const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 5;
 
@@ -57,6 +58,18 @@ impl Default for ProxyConfig {
             pending_ttl_secs: DEFAULT_PENDING_TTL_SECS,
             shutdown_grace_secs: DEFAULT_SHUTDOWN_GRACE_SECS,
         }
+    }
+}
+
+impl ProxyConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_queue_bytes < MIN_QUEUE_BYTES {
+            anyhow::bail!(
+                "invalid proxy.max_queue_bytes ({}): must be at least {MIN_QUEUE_BYTES} bytes",
+                self.max_queue_bytes
+            );
+        }
+        Ok(())
     }
 }
 
@@ -627,16 +640,12 @@ async fn downstream<R: AsyncRead + Unpin>(
                 // Could not attribute oversized line to a single pending request:
                 // fail all pending requests cleanly and end session so client never hangs.
                 let pending = shared.pending().drain_all();
-                for p in pending {
-                    let err = error_response(
-                        Some(&p.id),
-                        OVERSIZED_CODE,
-                        "mcpdiet: server response exceeded max_line_bytes; closing session",
-                    );
-                    if out.send(err).await.is_err() {
-                        break;
-                    }
-                }
+                send_error_drain(
+                    &out,
+                    pending.into_iter().map(|p| p.id),
+                    "mcpdiet: server response exceeded max_line_bytes; closing session",
+                )
+                .await;
                 return Ok(());
             }
             Frame::Line => {}
@@ -660,27 +669,16 @@ async fn downstream<R: AsyncRead + Unpin>(
                     out.max_bytes
                 );
                 shared.metrics().oversized += 1;
-                if let Some(cur_id) = response_id {
-                    let err = error_response(
-                        Some(&cur_id),
-                        OVERSIZED_CODE,
-                        "mcpdiet: server response exceeded max_queue_bytes; closing session",
-                    );
-                    if out.send(err).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                let pending = shared.pending().drain_all();
-                for p in pending {
-                    let err = error_response(
-                        Some(&p.id),
-                        OVERSIZED_CODE,
-                        "mcpdiet: server response exceeded max_queue_bytes; closing session",
-                    );
-                    if out.send(err).await.is_err() {
-                        break;
-                    }
-                }
+                let remaining = shared.pending().drain_all();
+                let ids = response_id
+                    .into_iter()
+                    .chain(remaining.into_iter().map(|p| p.id));
+                send_error_drain(
+                    &out,
+                    ids,
+                    "mcpdiet: server response exceeded max_queue_bytes; closing session",
+                )
+                .await;
                 return Ok(());
             }
         }
@@ -891,12 +889,34 @@ fn is_valid_server_jsonrpc(msg: &Value) -> bool {
     id_ok && body_ok
 }
 
+/// Sends `-32002` error responses for every id in `ids`.
+/// If one error response exceeds `max_queue_bytes`, logs it and continues draining the rest.
+async fn send_error_drain(out: &OutQueue, ids: impl IntoIterator<Item = Value>, message: &str) {
+    for id in ids {
+        let err = error_response(Some(&id), OVERSIZED_CODE, message);
+        match out.send(err).await {
+            Ok(()) => {}
+            Err(OutQueueError::Oversized) => {
+                error!("error response for request id {id} exceeded max_queue_bytes; skipping");
+            }
+            Err(OutQueueError::Closed) => {
+                error!("client stdout closed while draining pending error responses");
+                break;
+            }
+        }
+    }
+}
+
 /// Extracts a single unambiguous top-level `"id"` from the leading prefix of an oversized
 /// JSON-RPC object. Tracks brace/bracket depth and skips quoted strings (including escapes) so
 /// nested `"id"` keys or `"\"id\":"` substrings inside values are never misattributed.
-/// Returns `None` if a second top-level `"id"` appears in the prefix.
+/// Returns `None` if a second top-level `"id"` (or a truncated key that could spell `"id"`)
+/// appears in the prefix.
 fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(head).ok()?;
+    let text = match std::str::from_utf8(head) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&head[..e.valid_up_to()]).ok()?,
+    };
     let bytes = text.as_bytes();
     let mut pos = skip_ascii_ws(bytes, 0);
     if bytes.get(pos).copied() != Some(b'{') {
@@ -921,26 +941,31 @@ fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
                 return None;
             }
             let Some(end) = scan_json_string(bytes, pos) else {
-                // Truncated top-level key: fail closed if it could still spell `"id"`.
-                return if "\"id\"".starts_with(&text[pos..]) {
+                // Truncated top-level key: fail closed if it could still spell `"id"` (incl. escapes).
+                let frag = &text[pos..];
+                return if "\"id\"".starts_with(frag) || frag.contains('\\') {
                     None
                 } else {
                     found_id
                 };
             };
             let key: String = serde_json::from_str(&text[pos..end]).ok()?;
+            // Reject duplicate top-level `"id"` BEFORE checking for `:`.
+            if key == "id" && found_id.is_some() {
+                return None;
+            }
             pos = skip_ascii_ws(bytes, end);
-            if bytes.get(pos).copied() != Some(b':') {
-                return found_id;
+            if pos >= bytes.len() {
+                return if key == "id" { None } else { found_id };
+            }
+            if bytes[pos] != b':' {
+                return None;
             }
             pos = skip_ascii_ws(bytes, pos + 1);
             if pos >= bytes.len() {
                 return if key == "id" { None } else { found_id };
             }
             if key == "id" {
-                if found_id.is_some() {
-                    return None;
-                }
                 let mut de = serde_json::Deserializer::from_str(&text[pos..]).into_iter::<Value>();
                 let val = de.next()?.ok()?;
                 if !is_valid_request_id(&val) {
@@ -1397,6 +1422,20 @@ mod tests {
             extract_id_from_prefix(br#"{"jsonrpc":"2.0","id":1,"id":2,"result":"..."#),
             None
         );
+        // Duplicate/truncated top-level "id" edge cases must return None.
+        assert_eq!(extract_id_from_prefix(br#"{"id":1,"id""#), None);
+        assert_eq!(extract_id_from_prefix(br#"{"id":1,"i"#), None);
+        assert_eq!(extract_id_from_prefix(br#"{"id":1,""#), None);
+        assert_eq!(extract_id_from_prefix(br#"{"id":1,"id":2"#), None);
+        // Nested "id" alongside a valid unique top-level "id" keeps the top-level id.
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0","id":1,"result":{"id":2,"blob":"..."#),
+            Some(json!(1))
+        );
+        // Prefix cut mid-UTF-8 multibyte character (`ž` = [0xC5, 0xBE]) still recovers top-level id.
+        let mut split_utf8 = br#"{"jsonrpc":"2.0","id":1,"result":{"text":""#.to_vec();
+        split_utf8.push(0xC5);
+        assert_eq!(extract_id_from_prefix(&split_utf8), Some(json!(1)));
         // Normal truncated oversized response still yields the unique top-level id.
         assert_eq!(
             extract_id_from_prefix(br#"{"jsonrpc":"2.0","id":1,"result":{"text":"unterminated..."#),
@@ -1406,6 +1445,78 @@ mod tests {
             extract_id_from_prefix(br#"{"jsonrpc":"2.0","result":{"huge":"..."#),
             None
         );
+    }
+
+    #[test]
+    fn proxy_config_rejects_tiny_queue_bytes() {
+        let bad = ProxyConfig {
+            max_queue_bytes: MIN_QUEUE_BYTES - 1,
+            ..ProxyConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        let ok = ProxyConfig {
+            max_queue_bytes: MIN_QUEUE_BYTES,
+            ..ProxyConfig::default()
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn error_drain_continues_when_one_id_exceeds_queue_bytes() {
+        let s = Arc::new(shared(&[], false));
+        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
+        let compactor = Compactor::new(CompactConfig::default(), false);
+        let (out, mut rx) = OutQueue::new(256);
+
+        let huge_id = json!("k".repeat(300));
+        let now = Instant::now();
+        s.pending()
+            .insert(
+                huge_id.to_string(),
+                Pending {
+                    id: huge_id.clone(),
+                    method: "tools/call".into(),
+                    tool_name: None,
+                    started_at: now,
+                },
+            )
+            .expect("insert huge");
+        s.pending()
+            .insert(
+                "2".into(),
+                Pending {
+                    id: json!(2),
+                    method: "tools/call".into(),
+                    tool_name: None,
+                    started_at: now,
+                },
+            )
+            .expect("insert 2");
+
+        let big_resp = json!({
+            "jsonrpc": "2.0",
+            "id": huge_id,
+            "result": {"text": "x"}
+        })
+        .to_string()
+            + "\n";
+        let (mut server_tx, server_rx) = tokio::io::duplex(2048);
+        server_tx
+            .write_all(big_resp.as_bytes())
+            .await
+            .expect("write");
+        drop(server_tx);
+
+        downstream(Arc::clone(&s), redactor, compactor, server_rx, out, 4096)
+            .await
+            .expect("downstream ok");
+
+        let mut errs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let v: Value = serde_json::from_slice(&msg.data).expect("json");
+            errs.push((v["id"].clone(), v["error"]["code"].as_i64()));
+        }
+        assert_eq!(errs, vec![(json!(2), Some(OVERSIZED_CODE))]);
     }
 
     #[tokio::test]
