@@ -89,7 +89,7 @@ impl Compactor {
             std::process::id(),
             dur.subsec_nanos()
         ));
-        Self {
+        let mut compactor = Self {
             cfg,
             base_dir,
             session_dir,
@@ -97,7 +97,11 @@ impl Compactor {
             seq: 0,
             spilled_files: VecDeque::new(),
             spilled_bytes: 0,
+        };
+        if verify_private_dir(&compactor.base_dir).is_ok() {
+            compactor.scan_existing_spills();
         }
+        compactor
     }
 
     /// Compacts `result.content[*].text` of a `tools/call` response in place.
@@ -188,25 +192,96 @@ impl Compactor {
             verify_private_dir(&self.session_dir)?;
         }
 
-        self.evict_for(len);
+        self.evict_for(len)?;
         write_private_file(path, text.as_bytes())?;
         self.spilled_files.push_back((path.to_path_buf(), len));
         self.spilled_bytes = self.spilled_bytes.saturating_add(len);
         Ok(())
     }
 
-    fn evict_for(&mut self, incoming_bytes: u64) {
-        while (self.spilled_bytes.saturating_add(incoming_bytes) > self.cfg.max_spill_bytes
-            || self.spilled_files.len() >= self.cfg.max_spill_files)
-            && let Some((old_path, old_size)) = self.spilled_files.pop_front()
-        {
-            if let Err(e) = fs::remove_file(&old_path) {
-                if e.kind() != ErrorKind::NotFound {
-                    warn!("failed to evict old spill {}: {e}", old_path.display());
+    fn scan_existing_spills(&mut self) {
+        let mut found: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.base_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_file() {
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                found.push((mtime, path, meta.len()));
+            } else if meta.file_type().is_dir() && verify_private_dir(&path).is_ok() {
+                let Ok(sub_entries) = fs::read_dir(&path) else {
+                    continue;
+                };
+                for sub in sub_entries.flatten() {
+                    let sub_path = sub.path();
+                    let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
+                        continue;
+                    };
+                    if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_file() {
+                        continue;
+                    }
+                    let mtime = sub_meta.modified().unwrap_or(UNIX_EPOCH);
+                    found.push((mtime, sub_path, sub_meta.len()));
                 }
             }
-            self.spilled_bytes = self.spilled_bytes.saturating_sub(old_size);
         }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, path, size) in found {
+            self.spilled_bytes = self.spilled_bytes.saturating_add(size);
+            self.spilled_files.push_back((path, size));
+        }
+        if let Err(e) = self.evict_for(0) {
+            warn!("startup spill quota cleanup incomplete: {e}");
+        }
+    }
+
+    fn evict_for(&mut self, incoming_bytes: u64) -> io::Result<()> {
+        let mut retained: Vec<(PathBuf, u64)> = Vec::new();
+        let need_file_slot = incoming_bytes > 0;
+        while (self.spilled_bytes.saturating_add(incoming_bytes) > self.cfg.max_spill_bytes
+            || if need_file_slot {
+                self.spilled_files.len() >= self.cfg.max_spill_files
+            } else {
+                self.spilled_files.len() > self.cfg.max_spill_files
+            })
+            && let Some((old_path, old_size)) = self.spilled_files.pop_front()
+        {
+            match fs::remove_file(&old_path) {
+                Ok(()) => {
+                    self.spilled_bytes = self.spilled_bytes.saturating_sub(old_size);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.spilled_bytes = self.spilled_bytes.saturating_sub(old_size);
+                }
+                Err(e) => {
+                    warn!("failed to evict old spill {}: {e}", old_path.display());
+                    retained.push((old_path, old_size));
+                }
+            }
+        }
+        for item in retained.into_iter().rev() {
+            self.spilled_files.push_front(item);
+        }
+        if self.spilled_bytes.saturating_add(incoming_bytes) > self.cfg.max_spill_bytes
+            || (need_file_slot && self.spilled_files.len() >= self.cfg.max_spill_files)
+            || (!need_file_slot && self.spilled_files.len() > self.cfg.max_spill_files)
+        {
+            return Err(io::Error::other(format!(
+                "unable to free enough spill quota (used {} bytes / {} files, limit {} bytes / {} files)",
+                self.spilled_bytes,
+                self.spilled_files.len(),
+                self.cfg.max_spill_bytes,
+                self.cfg.max_spill_files
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -690,6 +765,114 @@ mod tests {
         assert_eq!(text_of(&m4), huge);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_scan_counts_existing_spills_ignores_symlinks_and_evicts() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink};
+
+        let base = temp_dir("startup-quota");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .expect("base dir");
+        let sess = base.join("old-session");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&sess)
+            .expect("session dir");
+
+        let write_file = |path: &Path, len: usize| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .expect("create");
+            f.write_all(&vec![b'x'; len]).expect("write");
+        };
+
+        let f1 = sess.join("0001-a.txt");
+        let f2 = sess.join("0002-b.txt");
+        let f3 = sess.join("0003-c.txt");
+        let outside = temp_dir("startup-outside");
+        fs::write(&outside, b"secret-outside").expect("outside");
+        let sym = sess.join("0004-link.txt");
+        write_file(&f1, 100);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        write_file(&f2, 100);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        write_file(&f3, 100);
+        symlink(&outside, &sym).expect("symlink");
+
+        let c = Compactor::new(CompactConfig {
+            spill_dir: Some(base.clone()),
+            max_spill_bytes: 250,
+            max_spill_files: 2,
+            ..CompactConfig::default()
+        });
+        assert!(!f1.exists(), "oldest existing spill must be evicted");
+        assert!(f2.exists() && f3.exists());
+        assert!(sym.exists(), "symlink must be ignored");
+        assert!(outside.exists(), "symlink target must remain untouched");
+        assert_eq!(c.spilled_bytes, 200);
+        assert_eq!(c.spilled_files.len(), 2);
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_eviction_does_not_subtract_bytes_from_quota() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+        let base = temp_dir("failed-evict");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .expect("base dir");
+        let ro_dir = base.join("ro-session");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ro_dir)
+            .expect("ro dir");
+        let file = ro_dir.join("0001-keep.txt");
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .expect("file");
+        f.write_all(&vec![b'z'; 500]).expect("write");
+        drop(f);
+
+        let mut c = Compactor::new(CompactConfig {
+            spill_dir: Some(base.clone()),
+            max_spill_bytes: 600,
+            max_spill_files: 1,
+            ..CompactConfig::default()
+        });
+        assert_eq!(c.spilled_bytes, 500);
+
+        // Make directory read-only so `remove_file` fails with EACCES.
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+        let res = c.evict_for(200);
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+        assert!(
+            res.is_err(),
+            "evict_for must fail when file cannot be removed"
+        );
+        assert_eq!(
+            c.spilled_bytes, 500,
+            "bytes must remain accounted on failure"
+        );
+        assert_eq!(c.spilled_files.len(), 1);
+        assert!(file.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

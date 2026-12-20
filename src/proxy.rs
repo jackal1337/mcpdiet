@@ -118,6 +118,10 @@ impl PendingMap {
     }
 
     fn remove(&mut self, key: &str) -> Option<Pending> {
+        let expired = self.prune_expired(Instant::now());
+        if expired > 0 {
+            warn!("expired {expired} stale pending request(s)");
+        }
         self.entries.remove(key)
     }
 
@@ -151,6 +155,12 @@ struct QueuedMsg {
     _permit: OwnedSemaphorePermit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutQueueError {
+    Oversized,
+    Closed,
+}
+
 /// Byte-bounded stdout queue: caps in-flight bytes via a shared semaphore.
 #[derive(Clone)]
 struct OutQueue {
@@ -171,22 +181,25 @@ impl OutQueue {
         (queue, rx)
     }
 
-    async fn send(&self, data: Vec<u8>) -> std::result::Result<(), ()> {
-        let cost = u32::try_from(data.len().saturating_add(1).clamp(1, self.max_bytes))
-            .unwrap_or(u32::MAX);
+    async fn send(&self, data: Vec<u8>) -> std::result::Result<(), OutQueueError> {
+        let needed = data.len().saturating_add(1);
+        if needed > self.max_bytes {
+            return Err(OutQueueError::Oversized);
+        }
+        let cost = u32::try_from(needed).map_err(|_| OutQueueError::Oversized)?;
         let permit = self
             .budget
             .clone()
             .acquire_many_owned(cost)
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| OutQueueError::Closed)?;
         self.tx
             .send(QueuedMsg {
                 data,
                 _permit: permit,
             })
             .await
-            .map_err(|_| ())
+            .map_err(|_| OutQueueError::Closed)
     }
 }
 
@@ -240,26 +253,40 @@ impl Proxy {
             max_line_bytes,
         ));
 
-        tokio::select! {
-            res = &mut downstream_task => {
-                log_task_result("server → client", res);
-                // Server stdout closed or terminated: stop reading client stdin.
-                upstream_task.abort();
-                let _ = tokio::time::timeout(Duration::from_millis(200), upstream_task).await;
-            }
-            res = &mut upstream_task => {
-                log_task_result("client → server", res);
-                // Client closed stdin and server stdin was shut down; let server drain briefly.
-                match tokio::time::timeout(shutdown_grace, &mut downstream_task).await {
-                    Ok(down_res) => log_task_result("server → client", down_res),
-                    Err(_) => {
-                        warn!(
-                            "server did not close stdout within {}s grace period; shutting down",
-                            shutdown_grace.as_secs()
-                        );
-                        downstream_task.abort();
-                        let _ = tokio::time::timeout(Duration::from_millis(200), downstream_task).await;
+        let prune_every = (pending_ttl / 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+        let mut prune_tick = tokio::time::interval(prune_every);
+        prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = prune_tick.tick() => {
+                    let expired = shared.pending().prune_expired(Instant::now());
+                    if expired > 0 {
+                        warn!("expired {expired} stale pending request(s)");
                     }
+                }
+                res = &mut downstream_task => {
+                    log_task_result("server → client", res);
+                    // Server stdout closed or terminated: stop reading client stdin.
+                    upstream_task.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(200), upstream_task).await;
+                    break;
+                }
+                res = &mut upstream_task => {
+                    log_task_result("client → server", res);
+                    // Client closed stdin and server stdin was shut down; let server drain briefly.
+                    match tokio::time::timeout(shutdown_grace, &mut downstream_task).await {
+                        Ok(down_res) => log_task_result("server → client", down_res),
+                        Err(_) => {
+                            warn!(
+                                "server did not close stdout within {}s grace period; shutting down",
+                                shutdown_grace.as_secs()
+                            );
+                            downstream_task.abort();
+                            let _ = tokio::time::timeout(Duration::from_millis(200), downstream_task).await;
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -332,8 +359,12 @@ where
                     OVERSIZED_CODE,
                     "mcpdiet: client request exceeded max_line_bytes",
                 );
-                if out.send(reply).await.is_err() {
-                    return Ok(());
+                match out.send(reply).await {
+                    Ok(()) => {}
+                    Err(OutQueueError::Oversized) => {
+                        error!("dropped client oversized-error reply exceeding max_queue_bytes");
+                    }
+                    Err(OutQueueError::Closed) => return Ok(()),
                 }
                 continue;
             }
@@ -346,8 +377,12 @@ where
         match process_client_line(&shared, line) {
             ClientAction::Forward => {}
             ClientAction::Reply(reply) => {
-                if out.send(reply).await.is_err() {
-                    return Ok(());
+                match out.send(reply).await {
+                    Ok(()) => {}
+                    Err(OutQueueError::Oversized) => {
+                        error!("dropped client reply exceeding max_queue_bytes");
+                    }
+                    Err(OutQueueError::Closed) => return Ok(()),
                 }
                 continue;
             }
@@ -615,8 +650,28 @@ async fn downstream<R: AsyncRead + Unpin>(
             ServerAction::ForwardRewritten(bytes) => bytes,
             ServerAction::Drop => continue,
         };
-        if out.send(msg).await.is_err() {
-            return Ok(()); // client stdout gone
+        match out.send(msg).await {
+            Ok(()) => {}
+            Err(OutQueueError::Closed) => return Ok(()), // client stdout gone
+            Err(OutQueueError::Oversized) => {
+                error!(
+                    "server message exceeded max_queue_bytes ({}); failing pending requests",
+                    out.max_bytes
+                );
+                shared.metrics().oversized += 1;
+                let pending = shared.pending().drain_all();
+                for p in pending {
+                    let err = error_response(
+                        Some(&p.id),
+                        OVERSIZED_CODE,
+                        "mcpdiet: server response exceeded max_queue_bytes; closing session",
+                    );
+                    if out.send(err).await.is_err() {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
         }
     }
 }
@@ -717,8 +772,10 @@ fn process_server_line(
     m.redactions += redactions as u64;
     m.spills += stats.spilled;
     m.minified += stats.minified;
-    m.record_schema_entries(schema);
-    m.record_hidden_tools(hidden);
+    if method == "tools/list" {
+        m.record_schema_entries(schema);
+        m.record_hidden_tools(hidden);
+    }
     if let Some(Pending {
         tool_name: Some(tool),
         started_at,
@@ -816,15 +873,106 @@ fn is_valid_server_jsonrpc(msg: &Value) -> bool {
     id_ok && body_ok
 }
 
-/// Best-effort extraction of top-level `"id"` from the leading prefix of an oversized JSON-RPC line.
+/// Extracts only a top-level `"id"` from the leading prefix of an oversized JSON-RPC object.
+/// Tracks brace/bracket depth and skips quoted strings (including escapes) so nested `"id"`
+/// keys or `"\"id\":"` substrings inside values are never misattributed.
 fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
     let text = std::str::from_utf8(head).ok()?;
-    let idx = text.find("\"id\"")?;
-    let after_key = text[idx + 4..].trim_start();
-    let after_colon = after_key.strip_prefix(':')?.trim_start();
-    let mut de = serde_json::Deserializer::from_str(after_colon).into_iter::<Value>();
-    let val = de.next()?.ok()?;
-    is_valid_request_id(&val).then_some(val)
+    let bytes = text.as_bytes();
+    let mut pos = skip_ascii_ws(bytes, 0);
+    if bytes.get(pos).copied() != Some(b'{') {
+        return None;
+    }
+    pos += 1;
+    let mut depth: usize = 1;
+    let mut expect_key = true;
+
+    while pos < bytes.len() {
+        pos = skip_ascii_ws(bytes, pos);
+        if pos >= bytes.len() {
+            return None;
+        }
+        let b = bytes[pos];
+        if depth == 1 && expect_key {
+            if b == b'}' {
+                return None;
+            }
+            if b != b'"' {
+                return None;
+            }
+            let end = scan_json_string(bytes, pos)?;
+            let key: String = serde_json::from_str(&text[pos..end]).ok()?;
+            pos = skip_ascii_ws(bytes, end);
+            if bytes.get(pos).copied() != Some(b':') {
+                return None;
+            }
+            pos = skip_ascii_ws(bytes, pos + 1);
+            if pos >= bytes.len() {
+                return None;
+            }
+            if key == "id" {
+                let mut de = serde_json::Deserializer::from_str(&text[pos..]).into_iter::<Value>();
+                let val = de.next()?.ok()?;
+                return is_valid_request_id(&val).then_some(val);
+            }
+            expect_key = false;
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                pos = scan_json_string(bytes, pos)?;
+            }
+            b'{' | b'[' => {
+                depth = depth.checked_add(1)?;
+                pos += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                pos += 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            b',' if depth == 1 => {
+                expect_key = true;
+                pos += 1;
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+    None
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+/// Scans a JSON string starting at `start` (`bytes[start] == b'"'`).
+/// Returns the byte offset immediately after the closing quote, or `None` if truncated.
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start).copied() != Some(b'"') {
+        return None;
+    }
+    let mut pos = start + 1;
+    let mut escaped = false;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(pos + 1);
+        }
+        pos += 1;
+    }
+    None
 }
 
 fn extract_text_preview(msg: &Value) -> Option<String> {
@@ -1195,9 +1343,74 @@ mod tests {
             extract_id_from_prefix(br#"{"jsonrpc":"2.0", "id" : "req-1" , "result":"#),
             Some(json!("req-1"))
         );
+        // Nested "id" must be ignored.
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0","result":{"id":99,"blob":"..."#),
+            None
+        );
+        // Escaped quotes containing `"id":99` inside a string value must be skipped.
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0","note":"\"id\":99","id":5,"result":"#),
+            Some(json!(5))
+        );
         assert_eq!(
             extract_id_from_prefix(br#"{"jsonrpc":"2.0","result":{"huge":"..."#),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn out_queue_rejects_oversized_message_without_clamping() {
+        let (q, _rx) = OutQueue::new(16);
+        assert_eq!(q.send(vec![b'a'; 16]).await, Err(OutQueueError::Oversized));
+        assert_eq!(q.send(vec![b'a'; 32]).await, Err(OutQueueError::Oversized));
+        assert_eq!(q.send(vec![b'a'; 15]).await, Ok(()));
+    }
+
+    #[test]
+    fn pending_map_remove_prunes_expired_entries() {
+        let mut p = PendingMap::new(Duration::from_millis(1));
+        let old = Instant::now() - Duration::from_secs(5);
+        assert_eq!(
+            p.insert(
+                "stale".into(),
+                Pending {
+                    id: json!("stale"),
+                    method: "m".into(),
+                    tool_name: None,
+                    started_at: old,
+                },
+            ),
+            Ok(())
+        );
+        assert!(p.remove("other").is_none());
+        assert!(p.entries.is_empty());
+    }
+
+    #[test]
+    fn tools_call_does_not_reset_schema_other_bucket() {
+        use crate::metrics::{MAX_TRACKED_NAMES, OTHER_NAME};
+
+        let s = shared(&[], false);
+        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
+        let mut compactor = Compactor::new(CompactConfig::default());
+
+        let tools: Vec<Value> = (0..(MAX_TRACKED_NAMES + 10))
+            .map(|i| json!({"name": format!("t_{i:04}")}))
+            .collect();
+        process_client_line(&s, br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let list_resp = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}).to_string();
+        let _ = process_server_line(&s, &redactor, &mut compactor, list_resp.as_bytes());
+        let other_before = s.metrics().schema[OTHER_NAME];
+        assert!(other_before > 0);
+
+        process_client_line(
+            &s,
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"t_0001"}}"#,
+        );
+        let call_resp =
+            br#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}]}}"#;
+        let _ = process_server_line(&s, &redactor, &mut compactor, call_resp);
+        assert_eq!(s.metrics().schema.get(OTHER_NAME), Some(&other_before));
     }
 }

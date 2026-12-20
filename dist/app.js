@@ -30,6 +30,8 @@
     statsTimer: null,
     statsSeq: 0,
     statsAbort: null,
+    sseReconnectTimer: null,
+    sseSource: null,
   };
 
   const els = {
@@ -384,16 +386,62 @@
     }, 150);
   }
 
-  function connectSse() {
-    const sseUrl = authToken
-      ? "/api/events?token=" + encodeURIComponent(authToken)
-      : "/api/events";
+  async function fetchSseTicket() {
+    const resp = await fetch("/api/sse-ticket", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "X-Mcpdiet-Token": authToken },
+    });
+    if (resp.status === 401) {
+      setConnStatus("reconnecting", "Auth required");
+      return null;
+    }
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return typeof data.ticket === "string" && data.ticket ? data.ticket : null;
+  }
+
+  function scheduleSseReconnect() {
+    if (state.sseReconnectTimer) return;
+    state.sseReconnectTimer = setTimeout(() => {
+      state.sseReconnectTimer = null;
+      connectSse();
+    }, 1500);
+  }
+
+  async function connectSse() {
+    if (state.sseSource) {
+      state.sseSource.close();
+      state.sseSource = null;
+    }
+    let sseUrl = "/api/events";
+    if (authToken) {
+      try {
+        const ticket = await fetchSseTicket();
+        if (!ticket) {
+          scheduleSseReconnect();
+          return;
+        }
+        sseUrl = "/api/events?ticket=" + encodeURIComponent(ticket);
+      } catch (_) {
+        setConnStatus("reconnecting", "Reconnecting");
+        scheduleSseReconnect();
+        return;
+      }
+    }
     const es = new EventSource(sseUrl);
+    state.sseSource = es;
     es.addEventListener("open", () => {
       setConnStatus("live", "Live");
     });
     es.addEventListener("error", () => {
       setConnStatus("reconnecting", "Reconnecting");
+      if (authToken) {
+        // Tickets are single-use: close so the browser does not replay the consumed ticket.
+        es.close();
+        if (state.sseSource === es) state.sseSource = null;
+        scheduleSseReconnect();
+      }
     });
     es.addEventListener("call", (e) => {
       try {

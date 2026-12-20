@@ -217,17 +217,16 @@ impl Redactor {
             }
             let mut out = String::with_capacity(cur.len().min(max_len));
             let mut last = 0usize;
-            let mut truncated = false;
             for caps in re.captures_iter(&cur) {
                 let Some(all) = caps.get(0) else {
                     continue;
                 };
                 if total_hits >= MAX_REPLACEMENTS_PER_STR {
-                    out.push_str(&cur[last..all.start()]);
-                    out.push_str("[REDACTED:limit_exceeded]");
-                    total_hits += 1;
-                    truncated = true;
-                    break;
+                    // Fail closed: discard partial output so secrets from later rules cannot leak.
+                    return Some((
+                        "[REDACTED:limit_exceeded]".to_owned(),
+                        total_hits.saturating_add(1),
+                    ));
                 }
                 let replacement = mask(&caps, kind);
                 let next_len = out
@@ -235,24 +234,18 @@ impl Redactor {
                     .saturating_add(all.start() - last)
                     .saturating_add(replacement.len());
                 if next_len > max_len {
-                    out.push_str(&cur[last..all.start()]);
-                    out.push_str("[REDACTED:limit_exceeded]");
-                    total_hits += 1;
-                    truncated = true;
-                    break;
+                    return Some((
+                        "[REDACTED:limit_exceeded]".to_owned(),
+                        total_hits.saturating_add(1),
+                    ));
                 }
                 out.push_str(&cur[last..all.start()]);
                 out.push_str(&replacement);
                 last = all.end();
                 total_hits += 1;
             }
-            if !truncated {
-                out.push_str(&cur[last..]);
-            }
+            out.push_str(&cur[last..]);
             cur = Cow::Owned(out);
-            if truncated {
-                break;
-            }
         }
         (total_hits > 0).then(|| (cur.into_owned(), total_hits))
     }
@@ -509,20 +502,17 @@ mod tests {
     }
 
     #[test]
-    fn excessive_matches_fail_closed_without_unbounded_growth() {
+    fn excessive_matches_fail_closed_discards_entire_string() {
         let r = Redactor::new(&RedactConfig {
-            builtin: false,
+            builtin: true,
             patterns: vec!["x".into()],
         })
         .expect("compiles");
-        let input = "x".repeat(MAX_REPLACEMENTS_PER_STR + 500);
+        // Put a secret before the limit-triggering tail; entire string must be replaced fail-closed.
+        let input = format!("prefix {GH} {}", "x".repeat(MAX_REPLACEMENTS_PER_STR + 500));
         let (out, hits) = r.redact_str(&input).expect("hits");
-        assert!(hits <= MAX_REPLACEMENTS_PER_STR + 1);
-        assert!(
-            out.ends_with("[REDACTED:limit_exceeded]"),
-            "tail: {}",
-            &out[out.len().saturating_sub(40)..]
-        );
-        assert!(out.len() <= input.len() + MAX_REDACT_GROWTH_BYTES + 64);
+        assert_eq!(out, "[REDACTED:limit_exceeded]");
+        assert!(!out.contains(GH));
+        assert!(hits <= MAX_REPLACEMENTS_PER_STR + 2);
     }
 }
