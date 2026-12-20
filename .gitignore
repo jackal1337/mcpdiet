@@ -1,0 +1,27 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock is committed (binary crate)
+
+# Local env / secrets
+.env
+.env.*
+!.env.example
+*.local.toml
+mcpdiet.local.toml
+
+# Runtime data
+/tmp/
+/spills/
+*.spill
+*.log
+
+# IDE / editor
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+.DS_Store

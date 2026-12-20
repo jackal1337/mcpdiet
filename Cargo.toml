@@ -1,0 +1,41 @@
+[package]
+name = "mcpdiet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Drop-in stdio MCP proxy: token metrics, lossless spill-to-disk compaction, tool firewall and secret redaction"
+keywords = ["mcp", "proxy", "llm", "tokens", "json-rpc"]
+categories = ["command-line-utilities", "development-tools"]
+
+[features]
+# Builds the `mock-mcp` test server used by the integration tests.
+mock = []
+
+[[bin]]
+name = "mcpdiet"
+path = "src/main.rs"
+
+[[bin]]
+name = "mock-mcp"
+path = "tests/support/mock_mcp.rs"
+required-features = ["mock"]
+test = false
+doc = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "io-util", "io-std", "process", "sync", "time"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["macros", "rt"] }
