@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mcpdiet — Live Proxy Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">mcpdiet</span>
+        <span class="brand-sub">stdio MCP proxy</span>
+      </div>
+      <div class="topbar-status">
+        <span id="dry-run-badge" class="badge badge-warn" hidden>Dry-run</span>
+        <span id="conn-badge" class="badge badge-connecting" role="status" aria-live="polite">Connecting</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid" aria-label="Session metrics">
+      <article class="kpi-card">
+        <div class="kpi-label">Tokens Saved</div>
+        <div class="kpi-value mono" id="kpi-saved-pct">0.0%</div>
+        <div class="kpi-meta mono" id="kpi-saved-sub">0 tokens saved</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Before &rarr; After</div>
+        <div class="kpi-value mono" id="kpi-before-after">0 &rarr; 0</div>
+        <div class="kpi-meta mono" id="kpi-upstream">0 upstream &middot; 0 spills</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Schema Overhead</div>
+        <div class="kpi-value mono" id="kpi-schema">0</div>
+        <div class="kpi-meta mono" id="kpi-schema-sub">0 tools in tools/list</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Blocked / Redacted</div>
+        <div class="kpi-value mono" id="kpi-security">0 / 0</div>
+        <div class="kpi-meta mono" id="kpi-security-sub">0 hidden tools</div>
+      </article>
+    </section>
+
+    <div class="workspace">
+      <section class="panel" aria-labelledby="tools-heading">
+        <div class="panel-head">
+          <h2 id="tools-heading">Top Token-Eating Tools</h2>
+          <span class="panel-count mono" id="tools-count">0 tools</span>
+        </div>
+        <div id="tools-list" class="tools-list"></div>
+
+        <div class="panel-subhead">
+          <h3>Schema Overhead (tools/list)</h3>
+          <span class="panel-count mono" id="schema-count">0 tokens</span>
+        </div>
+        <div id="schema-list" class="schema-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="stream-heading">
+        <div class="panel-head stream-head">
+          <div class="stream-title-row">
+            <h2 id="stream-heading">Live Call Stream</h2>
+            <span class="panel-count mono" id="stream-count">0 events</span>
+          </div>
+          <div class="filters" role="tablist" aria-label="Filter events">
+            <button type="button" class="filter-btn is-active" data-filter="all" role="tab" aria-selected="true">All</button>
+            <button type="button" class="filter-btn" data-filter="compacted" role="tab" aria-selected="false">Compacted</button>
+            <button type="button" class="filter-btn" data-filter="blocked" role="tab" aria-selected="false">Blocked</button>
+            <button type="button" class="filter-btn" data-filter="redacted" role="tab" aria-selected="false">Redacted</button>
+            <button type="button" class="filter-btn" data-filter="schema" role="tab" aria-selected="false">Schema</button>
+          </div>
+        </div>
+        <div id="stream-list" class="stream-list" aria-live="polite"></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div id="diff-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head">
+        <div class="modal-title-group">
+          <h2 id="modal-title" class="mono">Call Detail</h2>
+          <div id="modal-badges" class="event-badges"></div>
+        </div>
+        <button type="button" id="modal-close" class="icon-btn" aria-label="Close detail">Close</button>
+      </div>
+      <div id="modal-meta" class="modal-meta mono"></div>
+      <div id="modal-note" class="modal-note" hidden></div>
+      <div id="modal-diff" class="diff-grid">
+        <div class="diff-pane">
+          <div class="diff-pane-head">
+            <span>Before (redacted)</span>
+            <span id="modal-before-tokens" class="mono"></span>
+          </div>
+          <pre id="modal-before" class="diff-code mono"></pre>
+        </div>
+        <div class="diff-pane">
+          <div class="diff-pane-head">
+            <span>After (forwarded)</span>
+            <span id="modal-after-tokens" class="mono"></span>
+          </div>
+          <pre id="modal-after" class="diff-code mono"></pre>
+        </div>
+      </div>
+      <div id="modal-no-preview" class="empty-state" hidden>
+        No text payload preview recorded for this event.
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

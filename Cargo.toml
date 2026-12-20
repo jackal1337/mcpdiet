@@ -24,11 +24,13 @@ doc = false
 
 [dependencies]
 anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
 clap = { version = "4.6.10", features = ["derive"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-tokio = { version = "1.54.2", default-features = false, features = ["rt", "io-util", "io-std", "process", "sync", "time"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "io-util", "io-std", "process", "sync", "time", "net"] }
+tokio-stream = { version = "0.1.19", default-features = false, features = ["sync"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }

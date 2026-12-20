@@ -6,6 +6,7 @@ mod compact;
 mod firewall;
 mod metrics;
 mod proxy;
+mod web;
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -21,7 +22,9 @@ use tracing::{Level, error, info, warn};
 
 use crate::compact::{CompactConfig, Compactor};
 use crate::firewall::{Firewall, FirewallConfig, RedactConfig, Redactor};
+use crate::metrics::Telemetry;
 use crate::proxy::{Proxy, ProxyConfig};
+use crate::web::DashboardConfig;
 
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(5);
 
@@ -33,7 +36,7 @@ struct Cli {
     /// Path to a TOML config file.
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// Live dashboard address (not yet implemented).
+    /// Serve the live read-only dashboard on this address (loopback only by default).
     #[arg(long, value_name = "ADDR")]
     dashboard: Option<SocketAddr>,
     /// Measure and log only; forward all traffic unchanged.
@@ -51,6 +54,7 @@ struct Config {
     compact: CompactConfig,
     firewall: FirewallConfig,
     redact: RedactConfig,
+    dashboard: DashboardConfig,
 }
 
 fn main() -> ExitCode {
@@ -89,14 +93,27 @@ fn init_logging() {
 
 async fn run(cli: Cli) -> Result<u8> {
     let cfg = load_config(cli.config.as_deref())?;
-    if let Some(addr) = cli.dashboard {
-        warn!("--dashboard {addr}: dashboard is not implemented yet, ignoring");
-    }
+    let telemetry = Telemetry::new(cli.dry_run);
+    let dashboard_shutdown = if let Some(addr) = cli.dashboard {
+        let listener = web::bind(addr, &cfg.dashboard).await?;
+        let bound = listener.local_addr().unwrap_or(addr);
+        info!("dashboard listening at http://{bound}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dash_telemetry = telemetry.clone();
+        tokio::spawn(async move {
+            if let Err(e) = web::serve(listener, dash_telemetry, rx).await {
+                warn!("dashboard exited: {e:#}");
+            }
+        });
+        Some(tx)
+    } else {
+        None
+    };
     let proxy = Proxy {
         firewall: Firewall::new(&cfg.firewall)?,
         redactor: Redactor::new(&cfg.redact)?,
         compactor: Compactor::new(cfg.compact),
-        dry_run: cli.dry_run,
+        telemetry,
         max_line_bytes: cfg.proxy.max_line_bytes,
     };
     if cli.dry_run {
@@ -126,6 +143,9 @@ async fn run(cli: Cli) -> Result<u8> {
             server_out,
         )
         .await;
+    if let Some(tx) = dashboard_shutdown {
+        let _ = tx.send(());
+    }
 
     let status = match tokio::time::timeout(CHILD_EXIT_GRACE, child.wait()).await {
         Ok(status) => status?,

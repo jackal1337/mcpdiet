@@ -15,7 +15,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::compact::{CompactStats, Compactor};
 use crate::firewall::{Firewall, Redactor};
-use crate::metrics::{Metrics, estimate_tokens};
+use crate::metrics::{
+    CallEvent, EventKind, MAX_PREVIEW_CHARS, Metrics, Telemetry, estimate_tokens, now_ms,
+    truncate_preview,
+};
 
 const MAX_PENDING: usize = 4096;
 const OUT_QUEUE: usize = 256;
@@ -42,7 +45,7 @@ pub struct Proxy {
     pub firewall: Firewall,
     pub redactor: Redactor,
     pub compactor: Compactor,
-    pub dry_run: bool,
+    pub telemetry: Telemetry,
     pub max_line_bytes: usize,
 }
 
@@ -79,14 +82,17 @@ impl PendingMap {
 
 struct Shared {
     firewall: Firewall,
-    dry_run: bool,
-    metrics: Mutex<Metrics>,
+    telemetry: Telemetry,
     pending: Mutex<PendingMap>,
 }
 
 impl Shared {
+    fn dry_run(&self) -> bool {
+        self.telemetry.dry_run()
+    }
+
     fn metrics(&self) -> MutexGuard<'_, Metrics> {
-        self.metrics.lock().unwrap_or_else(PoisonError::into_inner)
+        self.telemetry.metrics()
     }
 
     fn pending(&self) -> MutexGuard<'_, PendingMap> {
@@ -113,13 +119,12 @@ impl Proxy {
             firewall,
             redactor,
             mut compactor,
-            dry_run,
+            telemetry,
             max_line_bytes,
         } = self;
         let shared = Arc::new(Shared {
             firewall,
-            dry_run,
-            metrics: Mutex::default(),
+            telemetry,
             pending: Mutex::default(),
         });
         let (tx, rx) = mpsc::channel(OUT_QUEUE);
@@ -153,7 +158,7 @@ impl Proxy {
             Err(e) => warn!("stdout writer task: {e}"),
             Ok(Ok(())) => {}
         }
-        std::mem::take(&mut *shared.metrics())
+        shared.telemetry.take_metrics()
     }
 }
 
@@ -243,11 +248,53 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> Option<Vec<u8>> {
             .check_call(name, msg.pointer("/params/arguments"))
         {
             shared.metrics().blocked += 1;
-            if !shared.dry_run {
+            let tokens = estimate_tokens(line);
+            if !shared.dry_run() {
                 warn!("blocked tools/call `{name}`: {reason}");
-                return Some(blocked_response(id, name, &reason));
+                let reply = blocked_response(id, name, &reason);
+                shared.telemetry.record_event(CallEvent {
+                    id: 0,
+                    ts_ms: now_ms(),
+                    method: method.to_owned(),
+                    tool: Some(name.to_owned()),
+                    kind: EventKind::Blocked,
+                    compacted: false,
+                    blocked: true,
+                    redacted: false,
+                    schema: false,
+                    tokens_before: tokens,
+                    tokens_after: estimate_tokens(&reply),
+                    latency_ms: Some(0),
+                    spills: 0,
+                    minified: 0,
+                    redactions: 0,
+                    note: Some(reason),
+                    before_preview: None,
+                    after_preview: None,
+                });
+                return Some(reply);
             }
             info!("dry-run: would block tools/call `{name}`: {reason}");
+            shared.telemetry.record_event(CallEvent {
+                id: 0,
+                ts_ms: now_ms(),
+                method: method.to_owned(),
+                tool: Some(name.to_owned()),
+                kind: EventKind::Blocked,
+                compacted: false,
+                blocked: true,
+                redacted: false,
+                schema: false,
+                tokens_before: tokens,
+                tokens_after: tokens,
+                latency_ms: Some(0),
+                spills: 0,
+                minified: 0,
+                redactions: 0,
+                note: Some(format!("dry-run: {reason}")),
+                before_preview: None,
+                after_preview: None,
+            });
         }
     }
     shared.pending().insert(
@@ -319,24 +366,27 @@ fn process_server_line(
     let mut schema = Vec::new();
     let mut hidden = Vec::new();
     let mut stats = CompactStats::default();
-    match (
-        method,
-        pending.as_ref().and_then(|p| p.tool_name.as_deref()),
-    ) {
+    let mut before_preview = None;
+    let mut after_preview = None;
+    let tool_opt = pending.as_ref().and_then(|p| p.tool_name.clone());
+    match (method, tool_opt.as_deref()) {
         ("tools/list", _) => {
             (schema, hidden) = inspect_tools_list(&shared.firewall, &mut msg);
             changed |= !hidden.is_empty();
         }
         ("tools/call", tool) => {
-            stats = compactor.compact_result(&mut msg, tool.unwrap_or("unknown"), shared.dry_run);
+            // Capture previews strictly AFTER redaction so secrets never reach the dashboard.
+            before_preview = extract_text_preview(&msg);
+            stats = compactor.compact_result(&mut msg, tool.unwrap_or("unknown"), shared.dry_run());
             changed |= stats.changed();
+            after_preview = extract_text_preview(&msg);
         }
         _ => {}
     }
 
     let rewritten = changed.then(|| serialize(&msg));
     let after = rewritten.as_ref().map_or(before, estimate_tokens);
-    let prefix = if shared.dry_run {
+    let prefix = if shared.dry_run() {
         "dry-run: would "
     } else {
         ""
@@ -358,6 +408,17 @@ fn process_server_line(
         );
     }
 
+    let latency_ms = pending
+        .as_ref()
+        .map(|p| u64::try_from(p.started_at.elapsed().as_millis()).unwrap_or(u64::MAX));
+    let schema_count = schema.len();
+    let schema_tokens: u64 = schema.iter().map(|(_, t)| *t).sum();
+    let hidden_summary = if hidden.is_empty() {
+        String::new()
+    } else {
+        format!("; hidden: {}", hidden.join(", "))
+    };
+
     let mut m = shared.metrics();
     m.responses += u64::from(pending.is_some());
     m.tokens_before += before;
@@ -377,10 +438,83 @@ fn process_server_line(
     }
     drop(m);
 
-    if shared.dry_run {
+    if method == "tools/list" {
+        shared.telemetry.record_event(CallEvent {
+            id: 0,
+            ts_ms: now_ms(),
+            method: method.to_owned(),
+            tool: None,
+            kind: EventKind::Schema,
+            compacted: false,
+            blocked: false,
+            redacted: redactions > 0,
+            schema: true,
+            tokens_before: before,
+            tokens_after: after,
+            latency_ms,
+            spills: 0,
+            minified: 0,
+            redactions: redactions as u64,
+            note: Some(format!(
+                "{schema_count} tools, {schema_tokens} schema tokens{hidden_summary}"
+            )),
+            before_preview: None,
+            after_preview: None,
+        });
+    } else if method == "tools/call" || redactions > 0 {
+        let kind = if stats.changed() {
+            EventKind::Compacted
+        } else if redactions > 0 {
+            EventKind::Redacted
+        } else {
+            EventKind::Call
+        };
+        shared.telemetry.record_event(CallEvent {
+            id: 0,
+            ts_ms: now_ms(),
+            method: method.to_owned(),
+            tool: tool_opt,
+            kind,
+            compacted: stats.changed(),
+            blocked: false,
+            redacted: redactions > 0,
+            schema: false,
+            tokens_before: before,
+            tokens_after: after,
+            latency_ms,
+            spills: stats.spilled,
+            minified: stats.minified,
+            redactions: redactions as u64,
+            note: None,
+            before_preview,
+            after_preview,
+        });
+    }
+
+    if shared.dry_run() {
         return None;
     }
     rewritten
+}
+
+fn extract_text_preview(msg: &Value) -> Option<String> {
+    let items = msg.pointer("/result/content")?.as_array()?;
+    let mut out = String::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            if !out.is_empty() {
+                out.push_str("\n---\n");
+            }
+            out.push_str(text);
+            if out.chars().count() >= MAX_PREVIEW_CHARS {
+                break;
+            }
+        }
+    }
+    (!out.is_empty()).then(|| truncate_preview(&out, MAX_PREVIEW_CHARS))
 }
 
 /// Records per-tool schema tokens and removes tools denied by the firewall.
@@ -531,8 +665,7 @@ mod tests {
         };
         Shared {
             firewall: Firewall::new(&cfg).expect("firewall"),
-            dry_run,
-            metrics: Mutex::default(),
+            telemetry: Telemetry::new(dry_run),
             pending: Mutex::default(),
         }
     }

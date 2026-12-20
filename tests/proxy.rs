@@ -346,3 +346,11 @@ fn spawn_failure_is_reported() {
     assert_eq!(out.code, Some(1));
     assert!(out.stderr.contains("failed to spawn"), "{}", out.stderr);
 }
+
+#[test]
+fn dashboard_refuses_non_loopback_by_default() {
+    let out = run(&["--dashboard", "0.0.0.0:0"], &[MOCK], &[]);
+    assert_eq!(out.code, Some(1));
+    assert!(out.messages.is_empty());
+    assert!(out.stderr.contains("non-loopback"), "{}", out.stderr);
+}
