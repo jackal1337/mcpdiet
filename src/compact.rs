@@ -3,8 +3,9 @@
 //! Callers must run secret redaction *before* `compact_result`, so spilled files
 //! never contain secrets.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,9 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::metrics::estimate_tokens;
+
+const DEFAULT_MAX_SPILL_BYTES: u64 = 128 * 1024 * 1024;
+const DEFAULT_MAX_SPILL_FILES: usize = 1000;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -26,8 +30,12 @@ pub struct CompactConfig {
     pub tail_chars: usize,
     /// Strip insignificant whitespace from JSON text content.
     pub minify_json: bool,
-    /// Base dir for spill sessions (default `$XDG_CACHE_HOME/mcpdiet/spills`).
+    /// Base dir for spill sessions (default: XDG_RUNTIME_DIR / XDG_STATE_HOME / ~/.local/state).
     pub spill_dir: Option<PathBuf>,
+    /// Maximum total bytes kept on disk in this session before evicting oldest spills.
+    pub max_spill_bytes: u64,
+    /// Maximum number of spill files kept on disk in this session.
+    pub max_spill_files: usize,
 }
 
 impl Default for CompactConfig {
@@ -38,6 +46,8 @@ impl Default for CompactConfig {
             tail_chars: 200,
             minify_json: true,
             spill_dir: None,
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
+            max_spill_files: DEFAULT_MAX_SPILL_FILES,
         }
     }
 }
@@ -56,26 +66,37 @@ impl CompactStats {
 
 pub struct Compactor {
     cfg: CompactConfig,
+    base_dir: PathBuf,
     session_dir: PathBuf,
     dir_ready: bool,
     seq: u64,
+    spilled_files: VecDeque<(PathBuf, u64)>,
+    spilled_bytes: u64,
 }
 
 impl Compactor {
     pub fn new(cfg: CompactConfig) -> Self {
-        let base = cfg
+        let base_dir = cfg
             .spill_dir
             .as_deref()
             .map_or_else(default_spill_dir, expand_home);
-        let secs = SystemTime::now()
+        let dur = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let session_dir = base.join(format!("{secs}-{}", std::process::id()));
+            .unwrap_or_default();
+        let session_dir = base_dir.join(format!(
+            "{}-{}-{:09}",
+            dur.as_secs(),
+            std::process::id(),
+            dur.subsec_nanos()
+        ));
         Self {
             cfg,
+            base_dir,
             session_dir,
             dir_ready: false,
             seq: 0,
+            spilled_files: VecDeque::new(),
+            spilled_bytes: 0,
         }
     }
 
@@ -150,11 +171,42 @@ impl Compactor {
     }
 
     fn write_spill(&mut self, path: &Path, text: &str) -> io::Result<()> {
-        if !self.dir_ready {
-            create_private_dir(&self.session_dir)?;
-            self.dir_ready = true;
+        let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        if self.cfg.max_spill_files == 0 || len > self.cfg.max_spill_bytes {
+            return Err(io::Error::other(format!(
+                "spill payload ({len} bytes) exceeds spill quota ({} bytes, {} files)",
+                self.cfg.max_spill_bytes, self.cfg.max_spill_files
+            )));
         }
-        write_private_file(path, text.as_bytes())
+
+        if !self.dir_ready {
+            ensure_private_dir(&self.base_dir)?;
+            ensure_private_dir(&self.session_dir)?;
+            self.dir_ready = true;
+        } else {
+            verify_private_dir(&self.base_dir)?;
+            verify_private_dir(&self.session_dir)?;
+        }
+
+        self.evict_for(len);
+        write_private_file(path, text.as_bytes())?;
+        self.spilled_files.push_back((path.to_path_buf(), len));
+        self.spilled_bytes = self.spilled_bytes.saturating_add(len);
+        Ok(())
+    }
+
+    fn evict_for(&mut self, incoming_bytes: u64) {
+        while (self.spilled_bytes.saturating_add(incoming_bytes) > self.cfg.max_spill_bytes
+            || self.spilled_files.len() >= self.cfg.max_spill_files)
+            && let Some((old_path, old_size)) = self.spilled_files.pop_front()
+        {
+            if let Err(e) = fs::remove_file(&old_path) {
+                if e.kind() != ErrorKind::NotFound {
+                    warn!("failed to evict old spill {}: {e}", old_path.display());
+                }
+            }
+            self.spilled_bytes = self.spilled_bytes.saturating_sub(old_size);
+        }
     }
 }
 
@@ -225,12 +277,31 @@ fn suffix(s: &str, chars: usize) -> &str {
         .map_or(s, |(i, _)| &s[i..])
 }
 
-fn default_spill_dir() -> PathBuf {
-    let cache = std::env::var_os("XDG_CACHE_HOME")
+fn env_abs_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    match cache {
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(unix)]
+fn default_spill_dir() -> PathBuf {
+    let base = env_abs_dir("XDG_RUNTIME_DIR")
+        .or_else(|| env_abs_dir("XDG_STATE_HOME"))
+        .or_else(|| env_abs_dir("HOME").map(|h| h.join(".local").join("state")))
+        .or_else(|| env_abs_dir("XDG_CACHE_HOME"));
+    match base {
+        Some(dir) => dir.join("mcpdiet").join("spills"),
+        None => std::env::temp_dir().join(format!("mcpdiet-spills-{}", current_euid())),
+    }
+}
+
+#[cfg(not(unix))]
+fn default_spill_dir() -> PathBuf {
+    let base = env_abs_dir("LOCALAPPDATA")
+        .or_else(|| env_abs_dir("XDG_STATE_HOME"))
+        .or_else(|| env_abs_dir("HOME").map(|h| h.join(".local").join("state")));
+    match base {
         Some(dir) => dir.join("mcpdiet").join("spills"),
         None => std::env::temp_dir().join("mcpdiet-spills"),
     }
@@ -244,24 +315,130 @@ fn expand_home(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` has no preconditions and cannot fail.
+    unsafe { geteuid() }
 }
 
-/// Non-unix: relies on the per-user profile/cache dir ACLs.
+/// Ensures `path` exists as a private (`0700`, non-symlink, owned by current euid) directory.
+/// Never calls `set_permissions` on an existing path that could be a symlink.
+#[cfg(unix)]
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // Create missing ancestors downward with mode 0700 without following leaf symlinks.
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("refusing to use symlinked spill path {}", cur.display()),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("spill path {} is not a directory", cur.display()),
+                    ));
+                }
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                let Some(parent) = cur.parent() else {
+                    return Err(e);
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                cur = parent;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    for dir in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    verify_private_dir(path)
+}
+
+/// Verifies `path` via `symlink_metadata` (does not follow symlinks):
+/// must be a real directory owned by the current euid with no group/other permissions.
+#[cfg(unix)]
+fn verify_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("spill directory {} must not be a symlink", path.display()),
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("spill path {} is not a directory", path.display()),
+        ));
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "spill directory {} is owned by uid {}, expected {euid}",
+                path.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "spill directory {} has insecure mode {:04o}; expected no group/other access",
+                path.display(),
+                mode
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Non-unix: relies on per-user profile/state dir ACLs.
 #[cfg(not(unix))]
-fn create_private_dir(path: &Path) -> io::Result<()> {
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
+}
+
+#[cfg(not(unix))]
+fn verify_private_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("invalid spill directory {}", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut opts = OpenOptions::new();
-    // `create_new` refuses to follow a pre-planted file or symlink.
+    // `create_new` (`O_CREAT | O_EXCL` on Unix) refuses to follow a pre-planted file or symlink.
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -269,8 +446,14 @@ fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    file.write_all(data)?;
-    file.flush()
+    let write_res = file.write_all(data).and_then(|()| file.flush());
+    drop(file);
+    if let Err(e) = write_res {
+        // Remove partial spill file on write/flush failure.
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -372,9 +555,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+            let mode =
+                |p: &Path| fs::symlink_metadata(p).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode(&path), 0o600);
             assert_eq!(mode(path.parent().expect("session dir")), 0o700);
+            assert_eq!(mode(&dir), 0o700);
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -429,6 +614,82 @@ mod tests {
                 .changed()
         );
         assert_eq!(msg, before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_or_group_readable_spill_dir() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+
+        let root = temp_dir("sec-symlink");
+        fs::create_dir_all(&root).expect("root");
+        let target = root.join("real");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .expect("target");
+        let link = root.join("link");
+        symlink(&target, &link).expect("symlink");
+
+        // Symlinked spill_dir must be refused (forwards inline without writing).
+        let payload = "A".repeat(2000);
+        let mut msg = tool_result(&payload);
+        let stats = compactor(&link, 50).compact_result(&mut msg, "t", false);
+        assert_eq!(stats.spilled, 0);
+        assert_eq!(text_of(&msg), payload);
+        assert!(fs::read_dir(&target).expect("read target").next().is_none());
+
+        // Pre-existing 0755 spill_dir must be refused.
+        let loose = root.join("loose");
+        fs::create_dir(&loose).expect("loose");
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut msg2 = tool_result(&payload);
+        let stats2 = compactor(&loose, 50).compact_result(&mut msg2, "t", false);
+        assert_eq!(stats2.spilled, 0);
+        assert_eq!(text_of(&msg2), payload);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforces_spill_quota_and_evicts_oldest() {
+        let dir = temp_dir("quota");
+        let mut c = Compactor::new(CompactConfig {
+            spill_threshold_tokens: 50,
+            head_chars: 20,
+            tail_chars: 10,
+            spill_dir: Some(dir.clone()),
+            max_spill_bytes: 2500,
+            max_spill_files: 2,
+            ..CompactConfig::default()
+        });
+
+        let payload = "B".repeat(1000);
+        let mut m1 = tool_result(&payload);
+        assert_eq!(c.compact_result(&mut m1, "a", false).spilled, 1);
+        let p1 = spill_path(text_of(&m1));
+        assert!(p1.exists());
+
+        let mut m2 = tool_result(&payload);
+        assert_eq!(c.compact_result(&mut m2, "b", false).spilled, 1);
+        let p2 = spill_path(text_of(&m2));
+        assert!(p1.exists() && p2.exists());
+
+        // 3rd spill exceeds max_spill_files=2 and max_spill_bytes=2500 -> evicts p1.
+        let mut m3 = tool_result(&payload);
+        assert_eq!(c.compact_result(&mut m3, "c", false).spilled, 1);
+        let p3 = spill_path(text_of(&m3));
+        assert!(!p1.exists(), "oldest spill must be evicted");
+        assert!(p2.exists() && p3.exists());
+        assert_eq!(c.spilled_bytes, 2000);
+
+        // Single payload larger than max_spill_bytes is not spilled (forwarded inline).
+        let huge = "C".repeat(3000);
+        let mut m4 = tool_result(&huge);
+        assert_eq!(c.compact_result(&mut m4, "d", false).spilled, 0);
+        assert_eq!(text_of(&m4), huge);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

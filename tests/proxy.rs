@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -25,10 +26,6 @@ impl Output {
             .iter()
             .find(|m| m["id"] == id)
             .unwrap_or_else(|| panic!("no response for id {id}; stderr:\n{}", self.stderr))
-    }
-
-    fn has_response(&self, id: i64) -> bool {
-        self.messages.iter().any(|m| m["id"] == id)
     }
 
     fn text(&self, id: i64) -> &str {
@@ -71,6 +68,12 @@ impl Drop for Scratch {
 }
 
 fn run(args: &[&str], server: &[&str], requests: &[Value]) -> Output {
+    let raw: Vec<String> = requests.iter().map(Value::to_string).collect();
+    let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
+    run_raw(args, server, &refs)
+}
+
+fn run_raw(args: &[&str], server: &[&str], lines: &[&str]) -> Output {
     let mut child = Command::new(MCPDIET)
         .args(args)
         .arg("--")
@@ -82,8 +85,8 @@ fn run(args: &[&str], server: &[&str], requests: &[Value]) -> Output {
         .expect("spawn mcpdiet");
     {
         let mut stdin = child.stdin.take().expect("stdin");
-        for req in requests {
-            writeln!(stdin, "{req}").expect("write request");
+        for line in lines {
+            writeln!(stdin, "{line}").expect("write request");
         }
     } // EOF → proxy closes server stdin → everything shuts down
     let out = child.wait_with_output().expect("wait mcpdiet");
@@ -313,7 +316,7 @@ fn dry_run_forwards_everything_unchanged() {
 }
 
 #[test]
-fn oversized_lines_are_dropped_not_buffered() {
+fn oversized_lines_return_controlled_error_without_hanging() {
     let scratch = Scratch::new("oversized");
     let config = scratch.config("[proxy]\nmax_line_bytes = 4096\n");
     let out = run(
@@ -324,13 +327,117 @@ fn oversized_lines_are_dropped_not_buffered() {
             call(2, "echo", json!({"text": "still alive"})),
         ]),
     );
-    assert!(!out.has_response(1));
+    let err = &out.response(1)["error"];
+    assert_eq!(err["code"], -32002, "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("max_line_bytes")),
+        "{err}"
+    );
     assert_eq!(out.text(2), "still alive");
     assert!(
         out.stderr.contains("exceeds max_line_bytes"),
         "{}",
         out.stderr
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_json_server_stdout_is_never_forwarded() {
+    let script = r#"echo "debug banner on stdout"
+echo '{"not":"jsonrpc"}'
+echo '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'"#;
+    let out = run(&[], &["sh", "-c", script], &[list(1)]);
+    assert_eq!(out.messages.len(), 1, "{:?}", out.messages);
+    assert_eq!(out.response(1)["result"]["ok"], true);
+    assert!(
+        out.stderr.contains("dropped non-JSON server stdout"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("dropped invalid JSON-RPC 2.0 server"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn invalid_client_json_fails_closed_and_hides_raw_deny_regex() {
+    let scratch = Scratch::new("fail-closed");
+    let secret_pattern = r"secret_internal_regex_marker";
+    let config = scratch.config(&format!(
+        "[firewall]\ndeny_tools = [\"delete_*\"]\ndeny_arg_patterns = ['{secret_pattern}']\n"
+    ));
+    let out = run_raw(
+        &["--config", config.to_str().expect("utf8 path")],
+        &[MOCK],
+        &[
+            "not valid json",
+            &call(1, "DELETE_EVERYTHING", json!({})).to_string(),
+            &call(2, "echo", json!({"text": "secret_internal_regex_marker"})).to_string(),
+            &call(3, "echo", json!({"text": "ok"})).to_string(),
+        ],
+    );
+    assert!(
+        out.messages
+            .iter()
+            .any(|m| m["error"]["code"] == -32700 && m["id"].is_null()),
+        "{:?}",
+        out.messages
+    );
+    // Case-insensitive deny_tools
+    assert_eq!(out.response(1)["error"]["code"], -32001);
+    // Raw deny regex must not leak into response or stderr
+    let err2 = &out.response(2)["error"];
+    assert_eq!(err2["code"], -32001);
+    assert!(
+        err2["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("deny_arg_rule #1") && !m.contains(secret_pattern)),
+        "{err2}"
+    );
+    assert!(!out.stderr.contains(secret_pattern), "{}", out.stderr);
+    assert_eq!(out.text(3), "ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn duplicate_pending_id_is_rejected_e2e() {
+    let script = r#"sleep 0.3
+echo '{"jsonrpc":"2.0","id":10,"result":{"tools":[]}}'"#;
+    let out = run(&[], &["sh", "-c", script], &[list(10), list(10)]);
+    let dup = out
+        .messages
+        .iter()
+        .find(|m| m["id"] == 10 && m["error"]["code"] == -32600);
+    assert!(
+        dup.is_some(),
+        "expected duplicate id error: {:?}",
+        out.messages
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stuck_server_exits_within_shutdown_grace() {
+    let scratch = Scratch::new("shutdown");
+    let config = scratch.config("[proxy]\nshutdown_grace_secs = 1\n");
+    let start = Instant::now();
+    let out = run(
+        &["--config", config.to_str().expect("utf8 path")],
+        &["sh", "-c", "exec sleep 30"],
+        &[],
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "proxy hung for {elapsed:?}; stderr:\n{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("grace period"), "{}", out.stderr);
 }
 
 #[cfg(unix)]

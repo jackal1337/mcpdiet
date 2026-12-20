@@ -26,8 +26,6 @@ use crate::metrics::Telemetry;
 use crate::proxy::{Proxy, ProxyConfig};
 use crate::web::DashboardConfig;
 
-const CHILD_EXIT_GRACE: Duration = Duration::from_secs(5);
-
 /// Drop-in stdio MCP proxy: token metrics, lossless spill-to-disk compaction,
 /// tool firewall and secret redaction.
 #[derive(Debug, Parser)]
@@ -94,27 +92,28 @@ fn init_logging() {
 async fn run(cli: Cli) -> Result<u8> {
     let cfg = load_config(cli.config.as_deref())?;
     let telemetry = Telemetry::new(cli.dry_run);
-    let dashboard_shutdown = if let Some(addr) = cli.dashboard {
+    let (dashboard_shutdown, dashboard_task) = if let Some(addr) = cli.dashboard {
         let listener = web::bind(addr, &cfg.dashboard).await?;
         let bound = listener.local_addr().unwrap_or(addr);
         info!("dashboard listening at http://{bound}");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let dash_telemetry = telemetry.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if let Err(e) = web::serve(listener, dash_telemetry, rx).await {
                 warn!("dashboard exited: {e:#}");
             }
         });
-        Some(tx)
+        (Some(tx), Some(handle))
     } else {
-        None
+        (None, None)
     };
+    let child_exit_grace = Duration::from_secs(cfg.proxy.shutdown_grace_secs.max(1));
     let proxy = Proxy {
         firewall: Firewall::new(&cfg.firewall)?,
         redactor: Redactor::new(&cfg.redact)?,
         compactor: Compactor::new(cfg.compact),
         telemetry,
-        max_line_bytes: cfg.proxy.max_line_bytes,
+        config: cfg.proxy,
     };
     if cli.dry_run {
         info!("dry-run: measuring only, traffic is forwarded unchanged");
@@ -146,8 +145,11 @@ async fn run(cli: Cli) -> Result<u8> {
     if let Some(tx) = dashboard_shutdown {
         let _ = tx.send(());
     }
+    if let Some(handle) = dashboard_task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
 
-    let status = match tokio::time::timeout(CHILD_EXIT_GRACE, child.wait()).await {
+    let status = match tokio::time::timeout(child_exit_grace, child.wait()).await {
         Ok(status) => status?,
         Err(_) => {
             warn!("MCP server did not exit after closing stdout; killing it");

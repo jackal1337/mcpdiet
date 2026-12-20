@@ -1,16 +1,16 @@
 //! Newline-delimited JSON-RPC pumps between the MCP client (our stdio) and the
-//! child MCP server. Order on the server → client path: redact → compact → forward.
+//! child MCP server. Order on the server → client path: validate → redact → compact → forward.
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, error, info, warn};
 
 use crate::compact::{CompactStats, Compactor};
@@ -21,22 +21,41 @@ use crate::metrics::{
 };
 
 const MAX_PENDING: usize = 4096;
-const OUT_QUEUE: usize = 256;
-/// JSON-RPC implementation-defined server error range.
-const BLOCKED_CODE: i64 = -32001;
+const OUT_QUEUE_SLOTS: usize = 256;
+const OVERSIZED_HEAD_BYTES: usize = 4096;
+const DEFAULT_MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_PENDING_TTL_SECS: u64 = 300;
+const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 5;
+
+/// Standard JSON-RPC 2.0 and implementation-defined server error codes.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
 const INTERNAL_ERROR: i64 = -32603;
+const BLOCKED_CODE: i64 = -32001;
+const OVERSIZED_CODE: i64 = -32002;
+const OVERLOADED_CODE: i64 = -32003;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyConfig {
-    /// Lines longer than this are dropped (OOM guard).
+    /// Lines longer than this are rejected (OOM guard).
     pub max_line_bytes: usize,
+    /// Byte budget shared across all messages queued for the stdout writer.
+    pub max_queue_bytes: usize,
+    /// Seconds before an unanswered pending request id expires.
+    pub pending_ttl_secs: u64,
+    /// Grace period in seconds when shutting down after one side closes.
+    pub shutdown_grace_secs: u64,
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            max_line_bytes: 32 * 1024 * 1024,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+            pending_ttl_secs: DEFAULT_PENDING_TTL_SECS,
+            shutdown_grace_secs: DEFAULT_SHUTDOWN_GRACE_SECS,
         }
     }
 }
@@ -46,37 +65,64 @@ pub struct Proxy {
     pub redactor: Redactor,
     pub compactor: Compactor,
     pub telemetry: Telemetry,
-    pub max_line_bytes: usize,
+    pub config: ProxyConfig,
 }
 
 struct Pending {
+    id: Value,
     method: String,
     tool_name: Option<String>,
     started_at: Instant,
 }
 
-/// Bounded `id -> request` map; evicts the oldest entry when full.
-#[derive(Default)]
-struct PendingMap(HashMap<String, Pending>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingError {
+    Duplicate,
+    Full,
+}
+
+/// Bounded `id -> request` map with TTL expiration and duplicate-ID rejection.
+struct PendingMap {
+    entries: HashMap<String, Pending>,
+    ttl: Duration,
+}
 
 impl PendingMap {
-    fn insert(&mut self, id: String, pending: Pending) {
-        if self.0.len() >= MAX_PENDING && !self.0.contains_key(&id) {
-            let oldest = self
-                .0
-                .iter()
-                .min_by_key(|(_, p)| p.started_at)
-                .map(|(k, _)| k.clone());
-            if let Some(key) = oldest {
-                warn!("pending request map full, forgetting request id {key}");
-                self.0.remove(&key);
-            }
+    fn new(ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
         }
-        self.0.insert(id, pending);
     }
 
-    fn remove(&mut self, id: &str) -> Option<Pending> {
-        self.0.remove(id)
+    fn prune_expired(&mut self, now: Instant) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, p| now.saturating_duration_since(p.started_at) < self.ttl);
+        before - self.entries.len()
+    }
+
+    fn insert(&mut self, key: String, pending: Pending) -> std::result::Result<(), PendingError> {
+        let expired = self.prune_expired(pending.started_at);
+        if expired > 0 {
+            warn!("expired {expired} stale pending request(s)");
+        }
+        if self.entries.contains_key(&key) {
+            return Err(PendingError::Duplicate);
+        }
+        if self.entries.len() >= MAX_PENDING {
+            return Err(PendingError::Full);
+        }
+        self.entries.insert(key, pending);
+        Ok(())
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Pending> {
+        self.entries.remove(key)
+    }
+
+    fn drain_all(&mut self) -> Vec<Pending> {
+        self.entries.drain().map(|(_, p)| p).collect()
     }
 }
 
@@ -100,8 +146,52 @@ impl Shared {
     }
 }
 
+struct QueuedMsg {
+    data: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+/// Byte-bounded stdout queue: caps in-flight bytes via a shared semaphore.
+#[derive(Clone)]
+struct OutQueue {
+    tx: mpsc::Sender<QueuedMsg>,
+    budget: Arc<Semaphore>,
+    max_bytes: usize,
+}
+
+impl OutQueue {
+    fn new(max_bytes: usize) -> (Self, mpsc::Receiver<QueuedMsg>) {
+        let cap = max_bytes.clamp(1, u32::MAX as usize);
+        let (tx, rx) = mpsc::channel(OUT_QUEUE_SLOTS);
+        let queue = Self {
+            tx,
+            budget: Arc::new(Semaphore::new(cap)),
+            max_bytes: cap,
+        };
+        (queue, rx)
+    }
+
+    async fn send(&self, data: Vec<u8>) -> std::result::Result<(), ()> {
+        let cost = u32::try_from(data.len().saturating_add(1).clamp(1, self.max_bytes))
+            .unwrap_or(u32::MAX);
+        let permit = self
+            .budget
+            .clone()
+            .acquire_many_owned(cost)
+            .await
+            .map_err(|_| ())?;
+        self.tx
+            .send(QueuedMsg {
+                data,
+                _permit: permit,
+            })
+            .await
+            .map_err(|_| ())
+    }
+}
+
 impl Proxy {
-    /// Runs until the server closes its stdout; returns the session metrics.
+    /// Runs both proxy directions with coordinated graceful shutdown; returns session metrics.
     pub async fn run<CI, CO, SI, SO>(
         self,
         client_in: CI,
@@ -118,68 +208,108 @@ impl Proxy {
         let Proxy {
             firewall,
             redactor,
-            mut compactor,
+            compactor,
             telemetry,
-            max_line_bytes,
+            config,
         } = self;
+        let max_line_bytes = config.max_line_bytes.max(1);
+        let pending_ttl = Duration::from_secs(config.pending_ttl_secs.max(1));
+        let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs.max(1));
+
         let shared = Arc::new(Shared {
             firewall,
             telemetry,
-            pending: Mutex::default(),
+            pending: Mutex::new(PendingMap::new(pending_ttl)),
         });
-        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let (out, rx) = OutQueue::new(config.max_queue_bytes);
         let writer = tokio::spawn(write_loop(client_out, rx));
-        let upstream = tokio::spawn(upstream(
+
+        let mut upstream_task = tokio::spawn(upstream(
             Arc::clone(&shared),
             client_in,
             server_in,
-            tx.clone(),
+            out.clone(),
             max_line_bytes,
         ));
-        if let Err(e) = downstream(
-            &shared,
-            &redactor,
-            &mut compactor,
+        let mut downstream_task = tokio::spawn(downstream(
+            Arc::clone(&shared),
+            redactor,
+            compactor,
             server_out,
-            tx,
+            out,
             max_line_bytes,
-        )
-        .await
-        {
-            error!("server → client: {e:#}");
+        ));
+
+        tokio::select! {
+            res = &mut downstream_task => {
+                log_task_result("server → client", res);
+                // Server stdout closed or terminated: stop reading client stdin.
+                upstream_task.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(200), upstream_task).await;
+            }
+            res = &mut upstream_task => {
+                log_task_result("client → server", res);
+                // Client closed stdin and server stdin was shut down; let server drain briefly.
+                match tokio::time::timeout(shutdown_grace, &mut downstream_task).await {
+                    Ok(down_res) => log_task_result("server → client", down_res),
+                    Err(_) => {
+                        warn!(
+                            "server did not close stdout within {}s grace period; shutting down",
+                            shutdown_grace.as_secs()
+                        );
+                        downstream_task.abort();
+                        let _ = tokio::time::timeout(Duration::from_millis(200), downstream_task).await;
+                    }
+                }
+            }
         }
-        // Server stdout is closed: nothing can be answered anymore.
-        upstream.abort();
-        if let Ok(Err(e)) = upstream.await {
-            warn!("client → server: {e:#}");
+
+        match tokio::time::timeout(shutdown_grace, writer).await {
+            Ok(Ok(Err(e))) => warn!("writing to client: {e}"),
+            Ok(Err(e)) => warn!("stdout writer task: {e}"),
+            Ok(Ok(Ok(()))) => {}
+            Err(_) => warn!(
+                "stdout writer did not flush within {}s grace period",
+                shutdown_grace.as_secs()
+            ),
         }
-        match writer.await {
-            Ok(Err(e)) => warn!("writing to client: {e}"),
-            Err(e) => warn!("stdout writer task: {e}"),
-            Ok(Ok(())) => {}
-        }
+
         shared.telemetry.take_metrics()
+    }
+}
+
+fn log_task_result(direction: &str, res: std::result::Result<Result<()>, tokio::task::JoinError>) {
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!("{direction}: {e:#}"),
+        Err(e) if e.is_cancelled() => {}
+        Err(e) => warn!("{direction} task failed: {e}"),
     }
 }
 
 /// Single stdout writer so messages from both pumps never interleave.
 async fn write_loop<W: AsyncWrite + Unpin>(
     mut out: W,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut rx: mpsc::Receiver<QueuedMsg>,
 ) -> io::Result<()> {
     while let Some(mut msg) = rx.recv().await {
-        msg.push(b'\n');
-        out.write_all(&msg).await?;
+        msg.data.push(b'\n');
+        out.write_all(&msg.data).await?;
         out.flush().await?;
     }
     Ok(())
+}
+
+enum ClientAction {
+    Forward,
+    Reply(Vec<u8>),
 }
 
 async fn upstream<I, W>(
     shared: Arc<Shared>,
     client_in: I,
     mut server_in: W,
-    out: mpsc::Sender<Vec<u8>>,
+    out: OutQueue,
     max_line_bytes: usize,
 ) -> Result<()>
 where
@@ -191,9 +321,20 @@ where
     loop {
         match read_frame(&mut reader, &mut buf, max_line_bytes).await? {
             Frame::Eof => break,
-            Frame::Oversized(n) => {
-                warn!("dropped {n}-byte client line: exceeds max_line_bytes ({max_line_bytes})");
+            Frame::Oversized { bytes, head } => {
+                warn!(
+                    "rejected {bytes}-byte client line: exceeds max_line_bytes ({max_line_bytes})"
+                );
                 shared.metrics().oversized += 1;
+                let id = extract_id_from_prefix(&head);
+                let reply = error_response(
+                    id.as_ref(),
+                    OVERSIZED_CODE,
+                    "mcpdiet: client request exceeded max_line_bytes",
+                );
+                if out.send(reply).await.is_err() {
+                    return Ok(());
+                }
                 continue;
             }
             Frame::Line => {}
@@ -202,9 +343,14 @@ where
         if line.is_empty() {
             continue;
         }
-        if let Some(reply) = process_client_line(&shared, line) {
-            out.send(reply).await.context("client output closed")?;
-            continue;
+        match process_client_line(&shared, line) {
+            ClientAction::Forward => {}
+            ClientAction::Reply(reply) => {
+                if out.send(reply).await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
         }
         server_in
             .write_all(line)
@@ -221,27 +367,108 @@ where
     Ok(())
 }
 
-/// Returns a reply to send straight back to the client (blocked call), or `None` to forward.
-fn process_client_line(shared: &Shared, line: &[u8]) -> Option<Vec<u8>> {
+/// Validates JSON-RPC 2.0 envelope and applies firewall policy fail-closed.
+fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
     let Ok(msg) = serde_json::from_slice::<Value>(line) else {
-        debug!(
-            "non-JSON client line ({} bytes), passing through",
+        warn!(
+            "rejected non-JSON client line ({} bytes) fail-closed",
             line.len()
         );
-        return None;
+        return ClientAction::Reply(error_response(
+            None,
+            PARSE_ERROR,
+            "mcpdiet: invalid JSON request",
+        ));
     };
+
+    let Some(obj) = msg.as_object() else {
+        warn!("rejected non-object JSON-RPC client message");
+        return ClientAction::Reply(error_response(
+            None,
+            INVALID_REQUEST,
+            "mcpdiet: JSON-RPC message must be an object",
+        ));
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        warn!("rejected client message without jsonrpc 2.0");
+        let resp_id = obj.get("id").filter(|v| is_valid_response_id(v));
+        return ClientAction::Reply(error_response(
+            resp_id,
+            INVALID_REQUEST,
+            "mcpdiet: expected jsonrpc 2.0",
+        ));
+    }
+
     shared.metrics().tokens_upstream += estimate_tokens(line);
-    // Requests have both; notifications and responses to server requests pass through.
-    let (Some(id), Some(method)) = (msg.get("id"), msg.get("method").and_then(Value::as_str))
-    else {
-        return None;
+
+    let Some(method_val) = obj.get("method") else {
+        // Client response to a server-initiated request.
+        let id_ok = obj.get("id").is_some_and(is_valid_response_id);
+        let body_ok = obj.contains_key("result") ^ obj.contains_key("error");
+        if id_ok && body_ok {
+            return ClientAction::Forward;
+        }
+        warn!("rejected malformed client JSON-RPC response");
+        return ClientAction::Reply(error_response(
+            None,
+            INVALID_REQUEST,
+            "mcpdiet: invalid JSON-RPC message",
+        ));
     };
+
+    let Some(method) = method_val.as_str().filter(|m| !m.is_empty()) else {
+        warn!("rejected client message with invalid method");
+        let resp_id = obj.get("id").filter(|v| is_valid_response_id(v));
+        return ClientAction::Reply(error_response(
+            resp_id,
+            INVALID_REQUEST,
+            "mcpdiet: method must be a non-empty string",
+        ));
+    };
+
+    let Some(id) = obj.get("id") else {
+        // Notification (no `id`). `tools/call` must never bypass firewall as a notification.
+        if method == "tools/call" {
+            warn!("rejected tools/call notification without request id");
+            return ClientAction::Reply(error_response(
+                None,
+                INVALID_REQUEST,
+                "mcpdiet: tools/call requires a valid request id",
+            ));
+        }
+        return ClientAction::Forward;
+    };
+
+    if !is_valid_request_id(id) {
+        warn!("rejected client request with invalid id type");
+        return ClientAction::Reply(error_response(
+            None,
+            INVALID_REQUEST,
+            "mcpdiet: request id must be a string or number",
+        ));
+    }
+
     shared.metrics().requests += 1;
+
     let tool_name = if method == "tools/call" {
-        msg.pointer("/params/name").and_then(Value::as_str)
+        let Some(name) = msg
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        else {
+            warn!("rejected malformed tools/call without string params.name");
+            return ClientAction::Reply(error_response(
+                Some(id),
+                INVALID_REQUEST,
+                "mcpdiet: tools/call requires string params.name",
+            ));
+        };
+        Some(name)
     } else {
         None
     };
+
     if let Some(name) = tool_name {
         if let Err(reason) = shared
             .firewall
@@ -272,7 +499,7 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> Option<Vec<u8>> {
                     before_preview: None,
                     after_preview: None,
                 });
-                return Some(reply);
+                return ClientAction::Reply(reply);
             }
             info!("dry-run: would block tools/call `{name}`: {reason}");
             shared.telemetry.record_event(CallEvent {
@@ -297,23 +524,46 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> Option<Vec<u8>> {
             });
         }
     }
-    shared.pending().insert(
-        id.to_string(),
-        Pending {
-            method: method.to_owned(),
-            tool_name: tool_name.map(str::to_owned),
-            started_at: Instant::now(),
-        },
-    );
-    None
+
+    let pending = Pending {
+        id: id.clone(),
+        method: method.to_owned(),
+        tool_name: tool_name.map(str::to_owned),
+        started_at: Instant::now(),
+    };
+    match shared.pending().insert(id.to_string(), pending) {
+        Ok(()) => ClientAction::Forward,
+        Err(PendingError::Duplicate) => {
+            warn!("rejected duplicate pending request id {id}");
+            ClientAction::Reply(error_response(
+                Some(id),
+                INVALID_REQUEST,
+                "mcpdiet: duplicate pending request id",
+            ))
+        }
+        Err(PendingError::Full) => {
+            warn!("rejected request id {id}: pending map full ({MAX_PENDING})");
+            ClientAction::Reply(error_response(
+                Some(id),
+                OVERLOADED_CODE,
+                "mcpdiet: too many pending requests",
+            ))
+        }
+    }
+}
+
+enum ServerAction {
+    ForwardOriginal,
+    ForwardRewritten(Vec<u8>),
+    Drop,
 }
 
 async fn downstream<R: AsyncRead + Unpin>(
-    shared: &Shared,
-    redactor: &Redactor,
-    compactor: &mut Compactor,
+    shared: Arc<Shared>,
+    redactor: Redactor,
+    mut compactor: Compactor,
     server_out: R,
-    out: mpsc::Sender<Vec<u8>>,
+    out: OutQueue,
     max_line_bytes: usize,
 ) -> Result<()> {
     let mut reader = BufReader::new(server_out);
@@ -321,10 +571,38 @@ async fn downstream<R: AsyncRead + Unpin>(
     loop {
         match read_frame(&mut reader, &mut buf, max_line_bytes).await? {
             Frame::Eof => return Ok(()),
-            Frame::Oversized(n) => {
-                warn!("dropped {n}-byte server line: exceeds max_line_bytes ({max_line_bytes})");
+            Frame::Oversized { bytes, head } => {
+                warn!(
+                    "server line ({bytes} bytes) exceeds max_line_bytes ({max_line_bytes}); not forwarding"
+                );
                 shared.metrics().oversized += 1;
-                continue;
+                if let Some(id) = extract_id_from_prefix(&head) {
+                    if shared.pending().remove(&id.to_string()).is_some() {
+                        let err = error_response(
+                            Some(&id),
+                            OVERSIZED_CODE,
+                            "mcpdiet: server response exceeded max_line_bytes",
+                        );
+                        if out.send(err).await.is_err() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+                // Could not attribute oversized line to a single pending request:
+                // fail all pending requests cleanly and end session so client never hangs.
+                let pending = shared.pending().drain_all();
+                for p in pending {
+                    let err = error_response(
+                        Some(&p.id),
+                        OVERSIZED_CODE,
+                        "mcpdiet: server response exceeded max_line_bytes; closing session",
+                    );
+                    if out.send(err).await.is_err() {
+                        break;
+                    }
+                }
+                return Ok(());
             }
             Frame::Line => {}
         }
@@ -332,28 +610,41 @@ async fn downstream<R: AsyncRead + Unpin>(
         if line.is_empty() {
             continue;
         }
-        let msg =
-            process_server_line(shared, redactor, compactor, line).unwrap_or_else(|| line.to_vec());
+        let msg = match process_server_line(&shared, &redactor, &mut compactor, line) {
+            ServerAction::ForwardOriginal => line.to_vec(),
+            ServerAction::ForwardRewritten(bytes) => bytes,
+            ServerAction::Drop => continue,
+        };
         if out.send(msg).await.is_err() {
             return Ok(()); // client stdout gone
         }
     }
 }
 
-/// Returns the rewritten message, or `None` to forward the original bytes unchanged.
+/// Validates JSON-RPC 2.0 from server, runs redaction (preserving protocol fields),
+/// then compacts/spills. Never forwards non-JSON or invalid JSON-RPC to stdout.
 fn process_server_line(
     shared: &Shared,
     redactor: &Redactor,
     compactor: &mut Compactor,
     line: &[u8],
-) -> Option<Vec<u8>> {
+) -> ServerAction {
     let Ok(mut msg) = serde_json::from_slice::<Value>(line) else {
-        debug!(
-            "non-JSON server line ({} bytes), passing through",
+        warn!(
+            "dropped non-JSON server stdout line ({} bytes); redirected diagnostic to stderr",
             line.len()
         );
-        return None;
+        return ServerAction::Drop;
     };
+
+    if !is_valid_server_jsonrpc(&msg) {
+        warn!(
+            "dropped invalid JSON-RPC 2.0 server stdout message ({} bytes)",
+            line.len()
+        );
+        return ServerAction::Drop;
+    }
+
     let before = estimate_tokens(line);
     let pending = match (msg.get("method"), msg.get("id")) {
         (None, Some(id)) => shared.pending().remove(&id.to_string()),
@@ -361,7 +652,7 @@ fn process_server_line(
     };
     let method = pending.as_ref().map_or("-", |p| p.method.as_str());
 
-    let redactions = redactor.redact_value(&mut msg);
+    let redactions = redactor.redact_jsonrpc_message(&mut msg);
     let mut changed = redactions > 0;
     let mut schema = Vec::new();
     let mut hidden = Vec::new();
@@ -492,9 +783,48 @@ fn process_server_line(
     }
 
     if shared.dry_run() {
-        return None;
+        return ServerAction::ForwardOriginal;
     }
-    rewritten
+    match rewritten {
+        Some(bytes) => ServerAction::ForwardRewritten(bytes),
+        None => ServerAction::ForwardOriginal,
+    }
+}
+
+fn is_valid_request_id(id: &Value) -> bool {
+    matches!(id, Value::String(_) | Value::Number(_))
+}
+
+fn is_valid_response_id(id: &Value) -> bool {
+    matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
+}
+
+fn is_valid_server_jsonrpc(msg: &Value) -> bool {
+    let Some(obj) = msg.as_object() else {
+        return false;
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return false;
+    }
+    if let Some(method) = obj.get("method") {
+        let method_ok = method.as_str().is_some_and(|m| !m.is_empty());
+        let id_ok = obj.get("id").is_none_or(is_valid_request_id);
+        return method_ok && id_ok;
+    }
+    let id_ok = obj.get("id").is_some_and(is_valid_response_id);
+    let body_ok = obj.contains_key("result") ^ obj.contains_key("error");
+    id_ok && body_ok
+}
+
+/// Best-effort extraction of top-level `"id"` from the leading prefix of an oversized JSON-RPC line.
+fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(head).ok()?;
+    let idx = text.find("\"id\"")?;
+    let after_key = text[idx + 4..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let mut de = serde_json::Deserializer::from_str(after_colon).into_iter::<Value>();
+    let val = de.next()?.ok()?;
+    is_valid_request_id(&val).then_some(val)
 }
 
 fn extract_text_preview(msg: &Value) -> Option<String> {
@@ -572,8 +902,11 @@ fn error_response(id: Option<&Value>, code: i64, message: &str) -> Vec<u8> {
 enum Frame {
     /// A complete line is in the buffer.
     Line,
-    /// A line exceeded the limit and was discarded (total bytes).
-    Oversized(usize),
+    /// A line exceeded the limit and was discarded (total bytes + small leading prefix).
+    Oversized {
+        bytes: usize,
+        head: Vec<u8>,
+    },
     Eof,
 }
 
@@ -587,12 +920,12 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
     if buf.capacity() > 1024 * 1024 {
         buf.shrink_to(64 * 1024);
     }
-    let mut discarded: Option<usize> = None;
+    let mut discarded: Option<(usize, Vec<u8>)> = None;
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
             return Ok(match discarded {
-                Some(n) => Frame::Oversized(n),
+                Some((bytes, head)) => Frame::Oversized { bytes, head },
                 None if buf.is_empty() => Frame::Eof,
                 None => Frame::Line,
             });
@@ -602,16 +935,32 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
             None => (chunk.len(), false),
         };
         match &mut discarded {
-            Some(n) => *n += take,
+            Some((bytes, head)) => {
+                *bytes += take;
+                if head.len() < OVERSIZED_HEAD_BYTES {
+                    let keep = (OVERSIZED_HEAD_BYTES - head.len()).min(take);
+                    head.extend_from_slice(&chunk[..keep]);
+                }
+            }
             None if buf.len() + take > max.saturating_add(1) => {
-                discarded = Some(buf.len() + take);
+                let mut head = Vec::with_capacity(OVERSIZED_HEAD_BYTES.min(buf.len() + take));
+                let from_buf = buf.len().min(OVERSIZED_HEAD_BYTES);
+                head.extend_from_slice(&buf[..from_buf]);
+                if head.len() < OVERSIZED_HEAD_BYTES {
+                    let from_chunk = (OVERSIZED_HEAD_BYTES - head.len()).min(take);
+                    head.extend_from_slice(&chunk[..from_chunk]);
+                }
+                discarded = Some((buf.len() + take, head));
                 buf.clear();
             }
             None => buf.extend_from_slice(&chunk[..take]),
         }
         reader.consume(take);
         if done {
-            return Ok(discarded.map_or(Frame::Line, Frame::Oversized));
+            return Ok(match discarded {
+                Some((bytes, head)) => Frame::Oversized { bytes, head },
+                None => Frame::Line,
+            });
         }
     }
 }
@@ -638,7 +987,7 @@ mod tests {
             {
                 Frame::Eof => return out,
                 Frame::Line => out.push(Ok(trim_eol(&buf).to_vec())),
-                Frame::Oversized(n) => out.push(Err(n)),
+                Frame::Oversized { bytes, .. } => out.push(Err(bytes)),
             }
         }
     }
@@ -666,7 +1015,7 @@ mod tests {
         Shared {
             firewall: Firewall::new(&cfg).expect("firewall"),
             telemetry: Telemetry::new(dry_run),
-            pending: Mutex::default(),
+            pending: Mutex::new(PendingMap::new(Duration::from_secs(60))),
         }
     }
 
@@ -675,16 +1024,85 @@ mod tests {
         let call =
             br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"delete_all"}}"#;
         let s = shared(&["delete_*"], false);
-        let reply = process_client_line(&s, call).expect("blocked");
+        let ClientAction::Reply(reply) = process_client_line(&s, call) else {
+            panic!("expected blocked reply");
+        };
         let reply: Value = serde_json::from_slice(&reply).expect("json");
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["error"]["code"], BLOCKED_CODE);
         assert!(s.pending().remove("7").is_none());
 
         let s = shared(&["delete_*"], true);
-        assert!(process_client_line(&s, call).is_none());
+        assert!(matches!(
+            process_client_line(&s, call),
+            ClientAction::Forward
+        ));
         assert_eq!(s.metrics().blocked, 1);
         assert!(s.pending().remove("7").is_some());
+    }
+
+    #[test]
+    fn non_json_and_invalid_client_requests_fail_closed() {
+        let s = shared(&[], false);
+        let ClientAction::Reply(reply) = process_client_line(&s, b"not json at all") else {
+            panic!("expected parse error reply");
+        };
+        let reply: Value = serde_json::from_slice(&reply).expect("json");
+        assert_eq!(reply["error"]["code"], PARSE_ERROR);
+
+        let ClientAction::Reply(reply) =
+            process_client_line(&s, br#"{"id":1,"method":"tools/list"}"#)
+        else {
+            panic!("expected invalid request reply");
+        };
+        let reply: Value = serde_json::from_slice(&reply).expect("json");
+        assert_eq!(reply["error"]["code"], INVALID_REQUEST);
+
+        // Object/bool/null id on a request must be rejected.
+        let ClientAction::Reply(reply) =
+            process_client_line(&s, br#"{"jsonrpc":"2.0","id":{},"method":"tools/list"}"#)
+        else {
+            panic!("expected invalid id reply");
+        };
+        let reply: Value = serde_json::from_slice(&reply).expect("json");
+        assert_eq!(reply["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[test]
+    fn duplicate_pending_id_is_rejected() {
+        let s = shared(&[], false);
+        let req = br#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#;
+        assert!(matches!(
+            process_client_line(&s, req),
+            ClientAction::Forward
+        ));
+        let ClientAction::Reply(reply) = process_client_line(&s, req) else {
+            panic!("expected duplicate id error");
+        };
+        let reply: Value = serde_json::from_slice(&reply).expect("json");
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["error"]["code"], INVALID_REQUEST);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("duplicate")),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn non_json_server_stdout_is_dropped() {
+        let s = shared(&[], false);
+        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
+        let mut compactor = Compactor::new(CompactConfig::default());
+        assert!(matches!(
+            process_server_line(&s, &redactor, &mut compactor, b"console.log('oops')"),
+            ServerAction::Drop
+        ));
+        assert!(matches!(
+            process_server_line(&s, &redactor, &mut compactor, br#"{"not":"jsonrpc"}"#),
+            ServerAction::Drop
+        ));
     }
 
     #[test]
@@ -692,9 +1110,16 @@ mod tests {
         let s = shared(&["secret_*"], false);
         let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let mut compactor = Compactor::new(CompactConfig::default());
-        process_client_line(&s, br#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#);
+        assert!(matches!(
+            process_client_line(&s, br#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#),
+            ClientAction::Forward
+        ));
         let resp = br#"{"jsonrpc":"2.0","id":"a","result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}},{"name":"secret_dump"}]}}"#;
-        let out = process_server_line(&s, &redactor, &mut compactor, resp).expect("rewritten");
+        let ServerAction::ForwardRewritten(out) =
+            process_server_line(&s, &redactor, &mut compactor, resp)
+        else {
+            panic!("expected rewritten response");
+        };
         let out: Value = serde_json::from_slice(&out).expect("json");
         assert_eq!(out["result"]["tools"].as_array().map(Vec::len), Some(1));
         let m = s.metrics();
@@ -708,22 +1133,71 @@ mod tests {
         let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
         let mut compactor = Compactor::new(CompactConfig::default());
         let resp = br#"{"jsonrpc":"2.0", "id":1, "result":{}}"#;
-        assert!(process_server_line(&s, &redactor, &mut compactor, resp).is_none());
+        assert!(matches!(
+            process_server_line(&s, &redactor, &mut compactor, resp),
+            ServerAction::ForwardOriginal
+        ));
     }
 
     #[test]
-    fn pending_map_is_bounded() {
-        let mut p = PendingMap::default();
-        for i in 0..MAX_PENDING + 10 {
-            p.insert(
-                i.to_string(),
-                Pending {
-                    method: "m".into(),
-                    tool_name: None,
-                    started_at: Instant::now(),
-                },
+    fn pending_map_is_bounded_and_expires_ttl() {
+        let mut p = PendingMap::new(Duration::from_secs(10));
+        let now = Instant::now();
+        for i in 0..MAX_PENDING {
+            assert_eq!(
+                p.insert(
+                    i.to_string(),
+                    Pending {
+                        id: json!(i),
+                        method: "m".into(),
+                        tool_name: None,
+                        started_at: now,
+                    },
+                ),
+                Ok(())
             );
         }
-        assert_eq!(p.0.len(), MAX_PENDING);
+        assert_eq!(
+            p.insert(
+                "overflow".into(),
+                Pending {
+                    id: json!("overflow"),
+                    method: "m".into(),
+                    tool_name: None,
+                    started_at: now,
+                },
+            ),
+            Err(PendingError::Full)
+        );
+        // After TTL passes, expired entries are pruned and insertion succeeds.
+        assert_eq!(
+            p.insert(
+                "fresh".into(),
+                Pending {
+                    id: json!("fresh"),
+                    method: "m".into(),
+                    tool_name: None,
+                    started_at: now + Duration::from_secs(11),
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(p.entries.len(), 1);
+    }
+
+    #[test]
+    fn extracts_id_from_oversized_prefix() {
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0","id":17,"result":{"content":..."#),
+            Some(json!(17))
+        );
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0", "id" : "req-1" , "result":"#),
+            Some(json!("req-1"))
+        );
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0","result":{"huge":"..."#),
+            None
+        );
     }
 }

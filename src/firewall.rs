@@ -1,6 +1,7 @@
 //! Tool firewall (allow/deny globs, argument patterns) and secret redaction.
 //!
-//! Redaction walks `serde_json::Value` strings, so it can never produce invalid JSON.
+//! Redaction walks `serde_json::Value` trees, preserving JSON validity and
+//! JSON-RPC protocol fields (`jsonrpc`, `id`, `method`).
 
 use std::borrow::Cow;
 
@@ -9,12 +10,18 @@ use regex::{Captures, Regex};
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Upper bound on regex replacements per string to prevent CPU/memory amplification.
+/// If exceeded, the remainder of the string is masked fail-closed.
+const MAX_REPLACEMENTS_PER_STR: usize = 4096;
+/// Upper bound on output growth from masking tags per string.
+const MAX_REDACT_GROWTH_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FirewallConfig {
-    /// Non-empty => only matching tools are allowed.
+    /// Non-empty => only matching tools are allowed (case-insensitive).
     pub allow_tools: Vec<String>,
-    /// Matching tools are hidden from `tools/list` and blocked in `tools/call`.
+    /// Matching tools are hidden from `tools/list` and blocked in `tools/call` (case-insensitive).
     pub deny_tools: Vec<String>,
     /// Regexes tested against every string value in `tools/call` arguments.
     pub deny_arg_patterns: Vec<String>,
@@ -31,38 +38,41 @@ impl Firewall {
         let arg_patterns = cfg
             .deny_arg_patterns
             .iter()
-            .map(|p| {
-                Regex::new(p).with_context(|| format!("invalid deny_arg_patterns entry `{p}`"))
+            .enumerate()
+            .map(|(i, p)| {
+                Regex::new(p).with_context(|| format!("invalid deny_arg_patterns entry #{}", i + 1))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            allow: cfg.allow_tools.clone(),
-            deny: cfg.deny_tools.clone(),
+            allow: cfg.allow_tools.iter().map(|p| p.to_lowercase()).collect(),
+            deny: cfg.deny_tools.iter().map(|p| p.to_lowercase()).collect(),
             arg_patterns,
         })
     }
 
     pub fn tool_allowed(&self, name: &str) -> bool {
-        if self.deny.iter().any(|p| glob_match(p, name)) {
+        let normalized = name.to_lowercase();
+        if self.deny.iter().any(|p| glob_match(p, &normalized)) {
             return false;
         }
-        self.allow.is_empty() || self.allow.iter().any(|p| glob_match(p, name))
+        self.allow.is_empty() || self.allow.iter().any(|p| glob_match(p, &normalized))
     }
 
     /// `Err(reason)` if the call must be blocked.
+    /// Never exposes raw deny regex strings in the returned reason.
     pub fn check_call(&self, name: &str, args: Option<&Value>) -> Result<(), String> {
         if !self.tool_allowed(name) {
             return Err("tool is not allowed by firewall policy".into());
         }
         let Some(args) = args else { return Ok(()) };
-        let mut hit: Option<&Regex> = None;
+        let mut hit_rule: Option<usize> = None;
         visit_strings(args, &mut |s| {
-            if hit.is_none() {
-                hit = self.arg_patterns.iter().find(|re| re.is_match(s));
+            if hit_rule.is_none() {
+                hit_rule = self.arg_patterns.iter().position(|re| re.is_match(s));
             }
         });
-        match hit {
-            Some(re) => Err(format!("arguments match deny pattern `{}`", re.as_str())),
+        match hit_rule {
+            Some(idx) => Err(format!("arguments match deny_arg_rule #{}", idx + 1)),
             None => Ok(()),
         }
     }
@@ -95,7 +105,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RedactConfig {
-    /// Enable the built-in secret patterns.
+    /// Enable the built-in secret patterns and sensitive-key redaction.
     pub builtin: bool,
     /// Extra regexes; a named group `secret` limits masking to that group.
     pub patterns: Vec<String>,
@@ -138,8 +148,41 @@ const BUILTIN_RULES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Top-level JSON-RPC protocol keys that must never be modified by redaction.
+fn is_protocol_field(key: &str) -> bool {
+    matches!(key, "jsonrpc" | "id" | "method")
+}
+
+/// Case-insensitive sensitive JSON object keys whose values are always redacted.
+fn is_sensitive_key(key: &str) -> bool {
+    let norm: String = key
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower == '-' { '_' } else { lower }
+        })
+        .collect();
+    matches!(
+        norm.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "token"
+            | "api_key"
+            | "apikey"
+            | "authorization"
+            | "cookie"
+            | "private_key"
+            | "client_secret"
+            | "access_token"
+            | "auth_token"
+            | "refresh_token"
+    )
+}
+
 pub struct Redactor {
     rules: Vec<(String, Regex)>,
+    redact_keys: bool,
 }
 
 impl Redactor {
@@ -148,44 +191,132 @@ impl Redactor {
         let builtin = builtin
             .iter()
             .map(|&(kind, re)| Ok((kind.to_owned(), Regex::new(re)?)));
-        let custom = cfg.patterns.iter().map(|p| {
-            let re = Regex::new(p).with_context(|| format!("invalid redact pattern `{p}`"))?;
+        let custom = cfg.patterns.iter().enumerate().map(|(i, p)| {
+            let re = Regex::new(p).with_context(|| format!("invalid redact pattern #{}", i + 1))?;
             Ok(("custom".to_owned(), re))
         });
         Ok(Self {
             rules: builtin.chain(custom).collect::<Result<_>>()?,
+            redact_keys: cfg.builtin,
         })
     }
 
     /// Redacted copy and hit count, or `None` when nothing matched.
+    /// Bounds replacements and growth per string; on overflow masks the tail fail-closed.
     pub fn redact_str(&self, s: &str) -> Option<(String, usize)> {
+        if s.is_empty() || self.rules.is_empty() {
+            return None;
+        }
+        let max_len = s.len().saturating_add(MAX_REDACT_GROWTH_BYTES);
         let mut cur = Cow::Borrowed(s);
-        let mut hits = 0;
+        let mut total_hits = 0usize;
+
         for (kind, re) in &self.rules {
-            let next = match re.replace_all(&cur, |caps: &Captures| {
-                hits += 1;
-                mask(caps, kind)
-            }) {
-                Cow::Owned(o) => Some(o),
-                Cow::Borrowed(_) => None,
-            };
-            if let Some(o) = next {
-                cur = Cow::Owned(o);
+            if !re.is_match(&cur) {
+                continue;
+            }
+            let mut out = String::with_capacity(cur.len().min(max_len));
+            let mut last = 0usize;
+            let mut truncated = false;
+            for caps in re.captures_iter(&cur) {
+                let Some(all) = caps.get(0) else {
+                    continue;
+                };
+                if total_hits >= MAX_REPLACEMENTS_PER_STR {
+                    out.push_str(&cur[last..all.start()]);
+                    out.push_str("[REDACTED:limit_exceeded]");
+                    total_hits += 1;
+                    truncated = true;
+                    break;
+                }
+                let replacement = mask(&caps, kind);
+                let next_len = out
+                    .len()
+                    .saturating_add(all.start() - last)
+                    .saturating_add(replacement.len());
+                if next_len > max_len {
+                    out.push_str(&cur[last..all.start()]);
+                    out.push_str("[REDACTED:limit_exceeded]");
+                    total_hits += 1;
+                    truncated = true;
+                    break;
+                }
+                out.push_str(&cur[last..all.start()]);
+                out.push_str(&replacement);
+                last = all.end();
+                total_hits += 1;
+            }
+            if !truncated {
+                out.push_str(&cur[last..]);
+            }
+            cur = Cow::Owned(out);
+            if truncated {
+                break;
             }
         }
-        (hits > 0).then(|| (cur.into_owned(), hits))
+        (total_hits > 0).then(|| (cur.into_owned(), total_hits))
     }
 
-    /// Redacts every string value in place; returns the number of hits.
-    pub fn redact_value(&self, v: &mut Value) -> usize {
+    /// Redacts a JSON-RPC message in place while preserving top-level protocol fields
+    /// (`jsonrpc`, `id`, `method`). Returns the number of hits.
+    pub fn redact_jsonrpc_message(&self, v: &mut Value) -> usize {
+        let Some(map) = v.as_object_mut() else {
+            return self.redact_value(v);
+        };
         let mut hits = 0;
-        visit_strings_mut(v, &mut |s| {
-            if let Some((redacted, n)) = self.redact_str(s) {
-                *s = redacted;
-                hits += n;
+        for (key, val) in map.iter_mut() {
+            if is_protocol_field(key) {
+                continue;
             }
-        });
+            hits += self.redact_entry(key, val);
+        }
         hits
+    }
+
+    /// Redacts every string value and sensitive-key entry in place; returns the number of hits.
+    pub fn redact_value(&self, v: &mut Value) -> usize {
+        match v {
+            Value::String(s) => {
+                if let Some((redacted, n)) = self.redact_str(s) {
+                    *s = redacted;
+                    n
+                } else {
+                    0
+                }
+            }
+            Value::Array(items) => items.iter_mut().map(|i| self.redact_value(i)).sum(),
+            Value::Object(map) => map
+                .iter_mut()
+                .map(|(k, val)| self.redact_entry(k, val))
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    fn redact_entry(&self, key: &str, val: &mut Value) -> usize {
+        if self.redact_keys && is_sensitive_key(key) {
+            return self.redact_sensitive_value(val);
+        }
+        self.redact_value(val)
+    }
+
+    fn redact_sensitive_value(&self, val: &mut Value) -> usize {
+        match val {
+            Value::Null => 0,
+            Value::String(s) if s.is_empty() || s.starts_with("[REDACTED:") => 0,
+            Value::String(_) | Value::Number(_) | Value::Bool(_) => {
+                *val = Value::String("[REDACTED:sensitive_key]".to_owned());
+                1
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .map(|i| self.redact_sensitive_value(i))
+                .sum(),
+            Value::Object(map) => map
+                .iter_mut()
+                .map(|(_, v)| self.redact_sensitive_value(v))
+                .sum(),
+        }
     }
 }
 
@@ -207,15 +338,6 @@ fn visit_strings(v: &Value, f: &mut impl FnMut(&str)) {
         Value::String(s) => f(s),
         Value::Array(items) => items.iter().for_each(|i| visit_strings(i, f)),
         Value::Object(map) => map.values().for_each(|i| visit_strings(i, f)),
-        _ => {}
-    }
-}
-
-fn visit_strings_mut(v: &mut Value, f: &mut impl FnMut(&mut String)) {
-    match v {
-        Value::String(s) => f(s),
-        Value::Array(items) => items.iter_mut().for_each(|i| visit_strings_mut(i, f)),
-        Value::Object(map) => map.values_mut().for_each(|i| visit_strings_mut(i, f)),
         _ => {}
     }
 }
@@ -255,19 +377,26 @@ mod tests {
     }
 
     #[test]
-    fn deny_wins_over_allow() {
-        let fw = firewall(&["read_*", "list_*"], &["read_secret*"], &[]);
+    fn deny_wins_over_allow_and_is_case_insensitive() {
+        let fw = firewall(&["Read_*", "list_*"], &["read_SECRET*"], &[]);
         assert!(fw.tool_allowed("read_file"));
+        assert!(fw.tool_allowed("READ_FILE"));
         assert!(!fw.tool_allowed("read_secrets"));
+        assert!(!fw.tool_allowed("READ_SECRETS"));
         assert!(!fw.tool_allowed("write_file"));
         assert!(firewall(&[], &[], &[]).tool_allowed("anything"));
     }
 
     #[test]
-    fn arg_patterns_check_nested_strings() {
-        let fw = firewall(&[], &[], &[r"rm\s+-rf"]);
-        let bad = json!({"cmd": {"argv": ["sh", "-c", "rm  -rf /"]}});
-        assert!(fw.check_call("shell", Some(&bad)).is_err());
+    fn arg_patterns_check_nested_strings_and_hide_raw_regex() {
+        let secret_regex = r"rm\s+-rf\s+/secret-internal-path";
+        let fw = firewall(&[], &[], &[r"foo", secret_regex]);
+        let bad = json!({"cmd": {"argv": ["sh", "-c", "rm  -rf /secret-internal-path"]}});
+        let err = fw
+            .check_call("shell", Some(&bad))
+            .expect_err("must be blocked");
+        assert_eq!(err, "arguments match deny_arg_rule #2");
+        assert!(!err.contains("secret-internal-path"), "{err}");
         assert!(fw.check_call("shell", Some(&json!({"cmd": "ls"}))).is_ok());
         assert!(fw.check_call("shell", None).is_ok());
     }
@@ -321,6 +450,54 @@ mod tests {
     }
 
     #[test]
+    fn key_based_redaction_covers_numbers_bools_and_case() {
+        let r = redactor();
+        let mut v = json!({
+            "result": {
+                "Password": 123456,
+                "API-Key": "short",
+                "authorization": true,
+                "cookie": ["sid=1", 999],
+                "client_secret": "xyz",
+                "token_count": 42,
+                "tokens": 100
+            }
+        });
+        let hits = r.redact_jsonrpc_message(&mut v);
+        assert_eq!(hits, 6);
+        assert_eq!(v["result"]["Password"], "[REDACTED:sensitive_key]");
+        assert_eq!(v["result"]["API-Key"], "[REDACTED:sensitive_key]");
+        assert_eq!(v["result"]["authorization"], "[REDACTED:sensitive_key]");
+        assert_eq!(v["result"]["cookie"][0], "[REDACTED:sensitive_key]");
+        assert_eq!(v["result"]["cookie"][1], "[REDACTED:sensitive_key]");
+        assert_eq!(v["result"]["client_secret"], "[REDACTED:sensitive_key]");
+        // Non-secret token counters must remain untouched.
+        assert_eq!(v["result"]["token_count"], 42);
+        assert_eq!(v["result"]["tokens"], 100);
+    }
+
+    #[test]
+    fn protocol_fields_are_never_redacted() {
+        let r = redactor();
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "id": format!("req-{GH}"),
+            "method": format!("tools/{AWS}"),
+            "result": {
+                "secret": "topsecret",
+                "text": format!("leak {GH}")
+            }
+        });
+        let hits = r.redact_jsonrpc_message(&mut msg);
+        assert_eq!(hits, 2);
+        assert_eq!(msg["jsonrpc"], "2.0");
+        assert_eq!(msg["id"], format!("req-{GH}"));
+        assert_eq!(msg["method"], format!("tools/{AWS}"));
+        assert_eq!(msg["result"]["secret"], "[REDACTED:sensitive_key]");
+        assert_eq!(msg["result"]["text"], "leak [REDACTED:github_token]");
+    }
+
+    #[test]
     fn custom_patterns_and_builtin_toggle() {
         let r = Redactor::new(&RedactConfig {
             builtin: false,
@@ -329,5 +506,23 @@ mod tests {
         .expect("compiles");
         let (out, _) = r.redact_str(&format!("internal-1234 {GH}")).expect("hit");
         assert_eq!(out, format!("internal-[REDACTED:custom] {GH}"));
+    }
+
+    #[test]
+    fn excessive_matches_fail_closed_without_unbounded_growth() {
+        let r = Redactor::new(&RedactConfig {
+            builtin: false,
+            patterns: vec!["x".into()],
+        })
+        .expect("compiles");
+        let input = "x".repeat(MAX_REPLACEMENTS_PER_STR + 500);
+        let (out, hits) = r.redact_str(&input).expect("hits");
+        assert!(hits <= MAX_REPLACEMENTS_PER_STR + 1);
+        assert!(
+            out.ends_with("[REDACTED:limit_exceeded]"),
+            "tail: {}",
+            &out[out.len().saturating_sub(40)..]
+        );
+        assert!(out.len() <= input.len() + MAX_REDACT_GROWTH_BYTES + 64);
     }
 }
