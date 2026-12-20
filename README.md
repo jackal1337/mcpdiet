@@ -73,7 +73,7 @@ child stdout  ──► validate ──► redact ──► spill (0700/0600) �
 ```
 
 - **Fixed order:** `validate → redact → spill (0700/0600, symlink & (dev, ino) checked, quota) → compact → send`. Neither the client nor spill files nor dashboard events ever receive unredacted secrets.
-- **Sacred `stdout`:** only valid JSON-RPC 2.0 messages are written to `stdout`. Non-JSON or malformed server output is dropped and diagnosed on `stderr`.
+- **Sacred `stdout`:** only valid single-object JSON-RPC 2.0 messages are written to `stdout` (`jsonrpc: "2.0"`, valid `id`/`method`/`params`/`error` shapes, `result`/`error` mutual exclusion, and no `id: null` on success responses; batch arrays are not supported). Non-JSON or malformed server output is dropped and diagnosed on `stderr`.
 - **Fail-closed checks:** invalid client JSON-RPC requests are rejected (`-32700` / `-32600`); duplicate pending request IDs are rejected with TTL expiration; top-level protocol fields (`jsonrpc`, `id`, `method`) are never redacted; excessive redaction hits or growth mask the entire string as `[REDACTED:limit_exceeded]`; raw deny regexes are never exposed (`deny_arg_rule #N`).
 - **Safe spill storage (Unix):** defaults to private per-user directories (`$XDG_RUNTIME_DIR` → `$XDG_STATE_HOME` → `~/.local/state` → `$XDG_CACHE_HOME`), verifies `symlink_metadata` (`!is_symlink`, `uid == euid`, `0700`/`0600`), creates files with `O_CREAT | O_EXCL` (`create_new`), enforces `max_spill_bytes` / `max_spill_files` only over exact mcpdiet session/file names, and re-verifies `(dev, ino)` and parent directory before every eviction.
 - **Memory & oversized bounds:** `max_line_bytes` (default 32 MiB) and a semaphore-backed `max_queue_bytes` (default 64 MiB, min 4096 bytes) bound buffering; oversized server messages emit `-32002` cleanly to affected pending requests without hanging.
@@ -84,6 +84,7 @@ child stdout  ──► validate ──► redact ──► spill (0700/0600) �
 - **Token counting:** estimated as `bytes / 4` (rounded up) in v0.1. An optional `tiktoken` feature is planned for exact tokenization.
 - **Transport:** stdio-only in v0.1 (no HTTP/SSE MCP transport or multi-server routing).
 - **Platform:** Unix-first security guarantees (`0700`/`0600` modes, `euid` and `(dev, ino)` checks, and `/dev/urandom` CSPRNG for SSE tickets; on non-Unix, remote SSE ticket generation returns `Unsupported` rather than using a weak fallback).
+- **Spill eviction:** `remove_file` after `symlink_metadata` + `(dev, ino)` is a userspace check inside a `0700` `flock`-locked session directory (kernel `unlinkat` is planned for v0.2).
 
 ## Testing
 
@@ -93,7 +94,7 @@ cargo clippy --all-targets --features mock -- -D warnings
 cargo test --features mock
 ```
 
-Runs 65 tests (53 unit + 12 end-to-end integration tests against the `mock-mcp` binary built under `--features mock`).
+Runs 79 tests (67 unit + 12 end-to-end integration tests against the `mock-mcp` binary built under `--features mock`).
 
 ## License
 

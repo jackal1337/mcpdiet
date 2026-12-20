@@ -576,9 +576,7 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
 
     let Some(method_val) = obj.get("method") else {
         // Client response to a server-initiated request.
-        let id_ok = obj.get("id").is_some_and(is_valid_response_id);
-        let body_ok = obj.contains_key("result") ^ obj.contains_key("error");
-        if id_ok && body_ok {
+        if is_valid_jsonrpc_response(obj) {
             return ClientAction::Forward;
         }
         warn!("rejected malformed client JSON-RPC response");
@@ -598,6 +596,26 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
             "mcpdiet: method must be a non-empty string",
         ));
     };
+
+    if obj.contains_key("result") || obj.contains_key("error") {
+        warn!("rejected client request containing result or error field");
+        let resp_id = obj.get("id").filter(|v| is_valid_response_id(v));
+        return ClientAction::Reply(error_response(
+            resp_id,
+            INVALID_REQUEST,
+            "mcpdiet: request must not contain result or error",
+        ));
+    }
+
+    if obj.get("params").is_some_and(|p| !is_valid_params(p)) {
+        warn!("rejected client request with non-structured params");
+        let resp_id = obj.get("id").filter(|v| is_valid_response_id(v));
+        return ClientAction::Reply(error_response(
+            resp_id,
+            INVALID_REQUEST,
+            "mcpdiet: params must be an object or array",
+        ));
+    }
 
     let Some(id) = obj.get("id") else {
         // Notification (no `id`). `tools/call` must never bypass firewall as a notification.
@@ -1018,6 +1036,35 @@ fn is_valid_response_id(id: &Value) -> bool {
     matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
 }
 
+fn is_valid_params(v: &Value) -> bool {
+    matches!(v, Value::Object(_) | Value::Array(_))
+}
+
+fn is_valid_error_object(v: &Value) -> bool {
+    let Some(err) = v.as_object() else {
+        return false;
+    };
+    let code_ok = err
+        .get("code")
+        .and_then(Value::as_number)
+        .is_some_and(|n| n.is_i64() || n.is_u64());
+    let message_ok = err.get("message").is_some_and(Value::is_string);
+    code_ok && message_ok
+}
+
+fn is_valid_jsonrpc_response(obj: &serde_json::Map<String, Value>) -> bool {
+    let has_result = obj.contains_key("result");
+    let has_error = obj.contains_key("error");
+    if has_result && !has_error {
+        obj.get("id").is_some_and(is_valid_request_id)
+    } else if has_error && !has_result {
+        obj.get("id").is_some_and(is_valid_response_id)
+            && obj.get("error").is_some_and(is_valid_error_object)
+    } else {
+        false
+    }
+}
+
 fn is_valid_server_jsonrpc(msg: &Value) -> bool {
     let Some(obj) = msg.as_object() else {
         return false;
@@ -1028,11 +1075,11 @@ fn is_valid_server_jsonrpc(msg: &Value) -> bool {
     if let Some(method) = obj.get("method") {
         let method_ok = method.as_str().is_some_and(|m| !m.is_empty());
         let id_ok = obj.get("id").is_none_or(is_valid_request_id);
-        return method_ok && id_ok;
+        let no_body = !obj.contains_key("result") && !obj.contains_key("error");
+        let params_ok = obj.get("params").is_none_or(is_valid_params);
+        return method_ok && id_ok && no_body && params_ok;
     }
-    let id_ok = obj.get("id").is_some_and(is_valid_response_id);
-    let body_ok = obj.contains_key("result") ^ obj.contains_key("error");
-    id_ok && body_ok
+    is_valid_jsonrpc_response(obj)
 }
 
 /// Sends `-32002` error responses for every id in `ids`.
@@ -1895,5 +1942,60 @@ mod tests {
             br#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}]}}"#;
         let _ = process_server_line(&s, &mut compactor, call_resp);
         assert_eq!(s.metrics().schema.get(OTHER_NAME), Some(&other_before));
+    }
+
+    #[test]
+    fn server_jsonrpc_validation_enforces_spec_shapes() {
+        // Rejected cases.
+        let invalid = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "result": {}}),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "error": {"code": -1, "message": "x"}}),
+            json!({"jsonrpc": "2.0", "method": "notify", "params": "bad"}),
+            json!({"jsonrpc": "2.0", "method": "notify", "params": 42}),
+            json!({"jsonrpc": "2.0", "method": "notify", "params": null}),
+            json!({"jsonrpc": "2.0", "id": null, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": 1, "error": "oops"}),
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"message": "missing code"}}),
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32600}}),
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 1.5, "message": "float"}}),
+        ];
+        for msg in &invalid {
+            assert!(!is_valid_server_jsonrpc(msg), "expected invalid: {msg}");
+        }
+
+        // Accepted cases.
+        let valid = [
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse"}}),
+            json!({"jsonrpc": "2.0", "method": "notify"}),
+            json!({"jsonrpc": "2.0", "method": "notify", "params": {"a": 1}}),
+            json!({"jsonrpc": "2.0", "method": "notify", "params": [1, 2]}),
+            json!({"jsonrpc": "2.0", "id": "req-1", "method": "ping", "params": {}}),
+        ];
+        for msg in &valid {
+            assert!(is_valid_server_jsonrpc(msg), "expected valid: {msg}");
+        }
+    }
+
+    #[test]
+    fn client_jsonrpc_validation_rejects_malformed_params_and_mixed_fields() {
+        let s = shared(&[], false);
+        let cases = [
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","result":{}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":"bad"}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":null,"result":{}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":3,"error":{"code":1.5,"message":"bad"}}"#.as_slice(),
+        ];
+        for line in cases {
+            match process_client_line(&s, line) {
+                ClientAction::Reply(bytes) => {
+                    let v: Value = serde_json::from_slice(&bytes).expect("valid error JSON");
+                    assert_eq!(v["error"]["code"], INVALID_REQUEST);
+                }
+                ClientAction::Forward => {
+                    panic!("expected rejection for {}", String::from_utf8_lossy(line));
+                }
+            }
+        }
     }
 }

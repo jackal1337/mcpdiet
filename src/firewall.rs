@@ -266,20 +266,59 @@ impl Redactor {
     }
 
     /// Redacts a JSON-RPC message in place while preserving top-level protocol fields
-    /// (`jsonrpc`, `id`, `method`). For `tools/list` (and any `inputSchema`/`outputSchema`
-    /// object), key-based redaction is skipped so JSON Schema property declarations like
-    /// `properties.password.type` are preserved while regex redaction still scrubs secrets.
+    /// (`jsonrpc`, `id`, `method`). For `tools/list` responses, key-based redaction is skipped
+    /// only inside `result.tools[*].inputSchema` and `result.tools[*].outputSchema` so JSON Schema
+    /// property declarations like `properties.password.type` are preserved while regex redaction
+    /// still scrubs secrets.
     pub fn redact_jsonrpc_message_for_method(&self, v: &mut Value, method: &str) -> usize {
         let Some(map) = v.as_object_mut() else {
             return self.redact_value_inner(v, true);
         };
-        let use_keys = method != "tools/list";
+        let is_tools_list = method == "tools/list";
         let mut hits = 0;
         for (key, val) in map.iter_mut() {
             if is_protocol_field(key) {
                 continue;
             }
-            hits += self.redact_entry(key, val, use_keys);
+            if is_tools_list && key == "result" {
+                hits += self.redact_tools_list_result(val);
+            } else {
+                hits += self.redact_entry(key, val, true);
+            }
+        }
+        hits
+    }
+
+    fn redact_tools_list_result(&self, val: &mut Value) -> usize {
+        let Some(map) = val.as_object_mut() else {
+            return self.redact_value_inner(val, true);
+        };
+        let mut hits = 0;
+        for (key, field) in map.iter_mut() {
+            if key == "tools" {
+                if let Some(tools) = field.as_array_mut() {
+                    for tool in tools.iter_mut() {
+                        hits += self.redact_tools_list_tool(tool);
+                    }
+                    continue;
+                }
+            }
+            hits += self.redact_entry(key, field, true);
+        }
+        hits
+    }
+
+    fn redact_tools_list_tool(&self, tool: &mut Value) -> usize {
+        let Some(map) = tool.as_object_mut() else {
+            return self.redact_value_inner(tool, true);
+        };
+        let mut hits = 0;
+        for (key, val) in map.iter_mut() {
+            if key == "inputSchema" || key == "outputSchema" {
+                hits += self.redact_value_inner(val, false);
+            } else {
+                hits += self.redact_entry(key, val, true);
+            }
         }
         hits
     }
@@ -313,9 +352,6 @@ impl Redactor {
     }
 
     fn redact_entry(&self, key: &str, val: &mut Value, use_keys: bool) -> usize {
-        if key == "inputSchema" || key == "outputSchema" {
-            return self.redact_value_inner(val, false);
-        }
         if use_keys && self.redact_keys && is_sensitive_key(key) {
             return self.redact_sensitive_value(val);
         }
@@ -646,6 +682,75 @@ mod tests {
         assert_eq!(
             msg["result"]["secret"]["exact"],
             "[REDACTED:limit_exceeded]"
+        );
+    }
+
+    #[test]
+    fn tools_call_redacts_sensitive_keys_inside_input_schema_and_output_schema() {
+        let r = redactor();
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "inputSchema": {
+                    "password": "secret"
+                },
+                "outputSchema": {
+                    "token": "tok-123"
+                },
+                "data": {
+                    "inputSchema": {
+                        "api_key": "k-456"
+                    }
+                }
+            }
+        });
+        let hits = r.redact_jsonrpc_message_for_method(&mut msg, "tools/call");
+        assert_eq!(hits, 3);
+        assert_eq!(
+            msg["result"]["inputSchema"]["password"],
+            "[REDACTED:sensitive_key]"
+        );
+        assert_eq!(
+            msg["result"]["outputSchema"]["token"],
+            "[REDACTED:sensitive_key]"
+        );
+        assert_eq!(
+            msg["result"]["data"]["inputSchema"]["api_key"],
+            "[REDACTED:sensitive_key]"
+        );
+    }
+
+    #[test]
+    fn tools_list_still_redacts_sensitive_keys_outside_schemas() {
+        let r = redactor();
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "token": "top-level-secret",
+                "tools": [{
+                    "name": "login",
+                    "secret": "tool-level-secret",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "password": {"type": "string"}
+                        }
+                    }
+                }]
+            }
+        });
+        let hits = r.redact_jsonrpc_message_for_method(&mut msg, "tools/list");
+        assert_eq!(hits, 2);
+        assert_eq!(msg["result"]["token"], "[REDACTED:sensitive_key]");
+        assert_eq!(
+            msg["result"]["tools"][0]["secret"],
+            "[REDACTED:sensitive_key]"
+        );
+        assert_eq!(
+            msg["result"]["tools"][0]["inputSchema"]["properties"]["password"]["type"],
+            "string"
         );
     }
 }
