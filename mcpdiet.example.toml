@@ -1,0 +1,52 @@
+# mcpdiet configuration example
+# Copy to mcpdiet.toml and pass with: mcpdiet --config mcpdiet.toml -- <cmd> [args...]
+# All structs use deny_unknown_fields; omit any field to keep its default.
+
+[proxy]
+# Drop/reject JSON-RPC lines longer than this (OOM guard). Default: 32 MiB.
+max_line_bytes = 33554432
+# Shared byte budget across messages queued for stdout. Default: 64 MiB. Minimum: 4096.
+max_queue_bytes = 67108864
+# Seconds before an unanswered pending request ID expires.
+pending_ttl_secs = 300
+# Grace period in seconds when shutting down after one side closes.
+shutdown_grace_secs = 5
+
+[compact]
+# Text items in `tools/call` results above this estimated token count are spilled to disk.
+spill_threshold_tokens = 2000
+# Characters kept inline from the start of spilled text.
+head_chars = 600
+# Characters kept inline from the end of spilled text (errors often live at the tail).
+tail_chars = 200
+# Strip insignificant whitespace from valid JSON text content (byte-exact otherwise).
+minify_json = true
+# Base directory for per-session spill subdirectories (0700 dirs, 0600 files on Unix).
+# Default: $XDG_RUNTIME_DIR/mcpdiet/spills -> $XDG_STATE_HOME -> ~/.local/state -> $XDG_CACHE_HOME.
+# spill_dir = "~/.local/state/mcpdiet/spills"
+# Session disk quota across owned spill files; oldest spills are evicted when exceeded.
+max_spill_bytes = 134217728
+max_spill_files = 1000
+
+[firewall]
+# Non-empty => whitelist (only matching tool names are allowed; case-insensitive `*` glob).
+allow_tools = []
+# Hidden from `tools/list` and blocked in `tools/call` (case-insensitive `*` glob).
+deny_tools = ["delete_*", "*_admin"]
+# Regexes tested against every string value in `tools/call` arguments.
+# Raw regexes are never exposed in responses, logs, or dashboard events (`deny_arg_rule #N`).
+deny_arg_patterns = []
+# deny_arg_patterns = ['rm\s+-rf']
+
+[redact]
+# Enable built-in secret patterns (AWS, GitHub, Slack, Google, OpenAI/Anthropic keys,
+# JWT, PEM private keys, Bearer) and sensitive-key redaction (including numeric/bool values).
+builtin = true
+# Extra regexes; a named group `(?P<secret>...)` limits masking to that capture group.
+patterns = []
+
+[dashboard]
+# Allow binding to non-loopback addresses (default: false). Requires a non-empty `token`.
+allow_remote = false
+# Shared secret required when `allow_remote = true` (optional on loopback).
+# token = "replace-with-a-long-random-secret"
