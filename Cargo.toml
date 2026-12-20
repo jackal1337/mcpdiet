@@ -1,6 +1,6 @@
 [package]
 name = "mcpdiet"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Drop-in stdio MCP proxy: token metrics, lossless spill-to-disk compaction, tool firewall and secret redaction"
