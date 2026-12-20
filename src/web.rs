@@ -357,20 +357,10 @@ fn generate_ticket() -> std::io::Result<String> {
 
 #[cfg(not(unix))]
 fn generate_ticket() -> std::io::Result<String> {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut buf = [0u8; 32];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    for (i, chunk) in buf.chunks_exact_mut(8).enumerate() {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u128(now);
-        h.write_usize(i);
-        chunk.copy_from_slice(&h.finish().to_le_bytes());
-    }
-    Ok(hex_encode(&buf))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "CSPRNG ticket generation requires /dev/urandom on Unix",
+    ))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

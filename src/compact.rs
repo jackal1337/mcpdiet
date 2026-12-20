@@ -66,6 +66,7 @@ impl CompactStats {
 
 pub struct Compactor {
     cfg: CompactConfig,
+    dry_run: bool,
     base_dir: PathBuf,
     session_dir: PathBuf,
     dir_ready: bool,
@@ -75,7 +76,7 @@ pub struct Compactor {
 }
 
 impl Compactor {
-    pub fn new(cfg: CompactConfig) -> Self {
+    pub fn new(cfg: CompactConfig, dry_run: bool) -> Self {
         let base_dir = cfg
             .spill_dir
             .as_deref()
@@ -91,6 +92,7 @@ impl Compactor {
         ));
         let mut compactor = Self {
             cfg,
+            dry_run,
             base_dir,
             session_dir,
             dir_ready: false,
@@ -98,7 +100,7 @@ impl Compactor {
             spilled_files: VecDeque::new(),
             spilled_bytes: 0,
         };
-        if verify_private_dir(&compactor.base_dir).is_ok() {
+        if !dry_run && verify_private_dir(&compactor.base_dir).is_ok() {
             compactor.scan_existing_spills();
         }
         compactor
@@ -108,6 +110,7 @@ impl Compactor {
     /// With `dry_run` nothing is written to disk (the message is still rewritten
     /// so the caller can measure what would be saved).
     pub fn compact_result(&mut self, msg: &mut Value, tool: &str, dry_run: bool) -> CompactStats {
+        let dry_run = dry_run || self.dry_run;
         let mut stats = CompactStats::default();
         let Some(items) = msg
             .pointer_mut("/result/content")
@@ -209,27 +212,33 @@ impl Compactor {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 continue;
             }
-            if meta.file_type().is_file() {
-                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-                found.push((mtime, path, meta.len()));
-            } else if meta.file_type().is_dir() && verify_private_dir(&path).is_ok() {
-                let Ok(sub_entries) = fs::read_dir(&path) else {
+            let dir_name = entry.file_name();
+            if !dir_name.to_str().is_some_and(is_spill_session_dir_name) {
+                continue;
+            }
+            if verify_private_dir(&path).is_err() {
+                continue;
+            }
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
                     continue;
                 };
-                for sub in sub_entries.flatten() {
-                    let sub_path = sub.path();
-                    let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
-                        continue;
-                    };
-                    if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_file() {
-                        continue;
-                    }
-                    let mtime = sub_meta.modified().unwrap_or(UNIX_EPOCH);
-                    found.push((mtime, sub_path, sub_meta.len()));
+                if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_file() {
+                    continue;
                 }
+                let file_name = sub.file_name();
+                if !file_name.to_str().is_some_and(is_spill_file_name) {
+                    continue;
+                }
+                let mtime = sub_meta.modified().unwrap_or(UNIX_EPOCH);
+                found.push((mtime, sub_path, sub_meta.len()));
             }
         }
         found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -253,6 +262,18 @@ impl Compactor {
             })
             && let Some((old_path, old_size)) = self.spilled_files.pop_front()
         {
+            if !old_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_spill_file_name)
+            {
+                warn!(
+                    "refusing to evict non-spill filename {}",
+                    old_path.display()
+                );
+                retained.push((old_path, old_size));
+                continue;
+            }
             match fs::remove_file(&old_path) {
                 Ok(()) => {
                     self.spilled_bytes = self.spilled_bytes.saturating_sub(old_size);
@@ -283,6 +304,42 @@ impl Compactor {
         }
         Ok(())
     }
+}
+
+/// Matches `<secs>-<pid>-<9-digit-nanos>`.
+fn is_spill_session_dir_name(name: &str) -> bool {
+    let mut parts = name.split('-');
+    let (Some(secs), Some(pid), Some(nanos), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !secs.is_empty()
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && nanos.len() == 9
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Matches `<seq(>=4 digits)>-<tool(1..=64 of [A-Za-z0-9_-])>.{json,txt}`.
+fn is_spill_file_name(name: &str) -> bool {
+    let stem = name
+        .strip_suffix(".json")
+        .or_else(|| name.strip_suffix(".txt"));
+    let Some(stem) = stem else {
+        return false;
+    };
+    let Some((seq, tool)) = stem.split_once('-') else {
+        return false;
+    };
+    seq.len() >= 4
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && !tool.is_empty()
+        && tool.len() <= 64
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn is_json(text: &str) -> bool {
@@ -543,13 +600,16 @@ mod tests {
     }
 
     fn compactor(dir: &Path, threshold: u64) -> Compactor {
-        Compactor::new(CompactConfig {
-            spill_threshold_tokens: threshold,
-            head_chars: 20,
-            tail_chars: 10,
-            spill_dir: Some(dir.to_path_buf()),
-            ..CompactConfig::default()
-        })
+        Compactor::new(
+            CompactConfig {
+                spill_threshold_tokens: threshold,
+                head_chars: 20,
+                tail_chars: 10,
+                spill_dir: Some(dir.to_path_buf()),
+                ..CompactConfig::default()
+            },
+            false,
+        )
     }
 
     fn tool_result(text: &str) -> Value {
@@ -729,15 +789,18 @@ mod tests {
     #[test]
     fn enforces_spill_quota_and_evicts_oldest() {
         let dir = temp_dir("quota");
-        let mut c = Compactor::new(CompactConfig {
-            spill_threshold_tokens: 50,
-            head_chars: 20,
-            tail_chars: 10,
-            spill_dir: Some(dir.clone()),
-            max_spill_bytes: 2500,
-            max_spill_files: 2,
-            ..CompactConfig::default()
-        });
+        let mut c = Compactor::new(
+            CompactConfig {
+                spill_threshold_tokens: 50,
+                head_chars: 20,
+                tail_chars: 10,
+                spill_dir: Some(dir.clone()),
+                max_spill_bytes: 2500,
+                max_spill_files: 2,
+                ..CompactConfig::default()
+            },
+            false,
+        );
 
         let payload = "B".repeat(1000);
         let mut m1 = tool_result(&payload);
@@ -777,11 +840,16 @@ mod tests {
             .mode(0o700)
             .create(&base)
             .expect("base dir");
-        let sess = base.join("old-session");
+        let sess = base.join("1700000000-1234-000000001");
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&sess)
             .expect("session dir");
+        let foreign_dir = base.join("other-dir");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&foreign_dir)
+            .expect("foreign dir");
 
         let write_file = |path: &Path, len: usize| {
             let mut f = OpenOptions::new()
@@ -796,24 +864,59 @@ mod tests {
         let f1 = sess.join("0001-a.txt");
         let f2 = sess.join("0002-b.txt");
         let f3 = sess.join("0003-c.txt");
+        let foreign_in_sess = sess.join("foreign.txt");
+        let foreign_in_base = base.join("notes.txt");
+        let foreign_in_dir = foreign_dir.join("0001-a.txt");
         let outside = temp_dir("startup-outside");
         fs::write(&outside, b"secret-outside").expect("outside");
         let sym = sess.join("0004-link.txt");
         write_file(&f1, 100);
+        write_file(&foreign_in_sess, 500);
+        write_file(&foreign_in_base, 500);
+        write_file(&foreign_in_dir, 500);
         std::thread::sleep(std::time::Duration::from_millis(15));
         write_file(&f2, 100);
         std::thread::sleep(std::time::Duration::from_millis(15));
         write_file(&f3, 100);
         symlink(&outside, &sym).expect("symlink");
 
-        let c = Compactor::new(CompactConfig {
-            spill_dir: Some(base.clone()),
-            max_spill_bytes: 250,
-            max_spill_files: 2,
-            ..CompactConfig::default()
-        });
+        // Dry-run must NOT scan or evict anything on disk even when over quota.
+        let dry = Compactor::new(
+            CompactConfig {
+                spill_dir: Some(base.clone()),
+                max_spill_bytes: 50,
+                max_spill_files: 0,
+                ..CompactConfig::default()
+            },
+            true,
+        );
+        assert!(f1.exists() && f2.exists() && f3.exists());
+        assert_eq!(dry.spilled_bytes, 0);
+        assert!(dry.spilled_files.is_empty());
+
+        let c = Compactor::new(
+            CompactConfig {
+                spill_dir: Some(base.clone()),
+                max_spill_bytes: 250,
+                max_spill_files: 2,
+                ..CompactConfig::default()
+            },
+            false,
+        );
         assert!(!f1.exists(), "oldest existing spill must be evicted");
         assert!(f2.exists() && f3.exists());
+        assert!(
+            foreign_in_sess.exists(),
+            "foreign file in session dir must remain untouched"
+        );
+        assert!(
+            foreign_in_base.exists(),
+            "foreign file in base dir must remain untouched"
+        );
+        assert!(
+            foreign_in_dir.exists(),
+            "file in foreign subdir must remain untouched"
+        );
         assert!(sym.exists(), "symlink must be ignored");
         assert!(outside.exists(), "symlink target must remain untouched");
         assert_eq!(c.spilled_bytes, 200);
@@ -833,7 +936,7 @@ mod tests {
             .mode(0o700)
             .create(&base)
             .expect("base dir");
-        let ro_dir = base.join("ro-session");
+        let ro_dir = base.join("1700000000-1234-000000002");
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&ro_dir)
@@ -848,12 +951,15 @@ mod tests {
         f.write_all(&vec![b'z'; 500]).expect("write");
         drop(f);
 
-        let mut c = Compactor::new(CompactConfig {
-            spill_dir: Some(base.clone()),
-            max_spill_bytes: 600,
-            max_spill_files: 1,
-            ..CompactConfig::default()
-        });
+        let mut c = Compactor::new(
+            CompactConfig {
+                spill_dir: Some(base.clone()),
+                max_spill_bytes: 600,
+                max_spill_files: 1,
+                ..CompactConfig::default()
+            },
+            false,
+        );
         assert_eq!(c.spilled_bytes, 500);
 
         // Make directory read-only so `remove_file` fails with EACCES.

@@ -588,8 +588,8 @@ fn process_client_line(shared: &Shared, line: &[u8]) -> ClientAction {
 }
 
 enum ServerAction {
-    ForwardOriginal,
-    ForwardRewritten(Vec<u8>),
+    ForwardOriginal { id: Option<Value> },
+    ForwardRewritten { bytes: Vec<u8>, id: Option<Value> },
     Drop,
 }
 
@@ -645,9 +645,10 @@ async fn downstream<R: AsyncRead + Unpin>(
         if line.is_empty() {
             continue;
         }
-        let msg = match process_server_line(&shared, &redactor, &mut compactor, line) {
-            ServerAction::ForwardOriginal => line.to_vec(),
-            ServerAction::ForwardRewritten(bytes) => bytes,
+        let (msg, response_id) = match process_server_line(&shared, &redactor, &mut compactor, line)
+        {
+            ServerAction::ForwardOriginal { id } => (line.to_vec(), id),
+            ServerAction::ForwardRewritten { bytes, id } => (bytes, id),
             ServerAction::Drop => continue,
         };
         match out.send(msg).await {
@@ -659,6 +660,16 @@ async fn downstream<R: AsyncRead + Unpin>(
                     out.max_bytes
                 );
                 shared.metrics().oversized += 1;
+                if let Some(cur_id) = response_id {
+                    let err = error_response(
+                        Some(&cur_id),
+                        OVERSIZED_CODE,
+                        "mcpdiet: server response exceeded max_queue_bytes; closing session",
+                    );
+                    if out.send(err).await.is_err() {
+                        return Ok(());
+                    }
+                }
                 let pending = shared.pending().drain_all();
                 for p in pending {
                     let err = error_response(
@@ -705,6 +716,10 @@ fn process_server_line(
         (None, Some(id)) => shared.pending().remove(&id.to_string()),
         _ => None,
     };
+    let response_id = pending
+        .as_ref()
+        .map(|p| p.id.clone())
+        .or_else(|| msg.get("id").filter(|v| is_valid_request_id(v)).cloned());
     let method = pending.as_ref().map_or("-", |p| p.method.as_str());
 
     let redactions = redactor.redact_jsonrpc_message(&mut msg);
@@ -840,11 +855,14 @@ fn process_server_line(
     }
 
     if shared.dry_run() {
-        return ServerAction::ForwardOriginal;
+        return ServerAction::ForwardOriginal { id: response_id };
     }
     match rewritten {
-        Some(bytes) => ServerAction::ForwardRewritten(bytes),
-        None => ServerAction::ForwardOriginal,
+        Some(bytes) => ServerAction::ForwardRewritten {
+            bytes,
+            id: response_id,
+        },
+        None => ServerAction::ForwardOriginal { id: response_id },
     }
 }
 
@@ -873,9 +891,10 @@ fn is_valid_server_jsonrpc(msg: &Value) -> bool {
     id_ok && body_ok
 }
 
-/// Extracts only a top-level `"id"` from the leading prefix of an oversized JSON-RPC object.
-/// Tracks brace/bracket depth and skips quoted strings (including escapes) so nested `"id"`
-/// keys or `"\"id\":"` substrings inside values are never misattributed.
+/// Extracts a single unambiguous top-level `"id"` from the leading prefix of an oversized
+/// JSON-RPC object. Tracks brace/bracket depth and skips quoted strings (including escapes) so
+/// nested `"id"` keys or `"\"id\":"` substrings inside values are never misattributed.
+/// Returns `None` if a second top-level `"id"` appears in the prefix.
 fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
     let text = std::str::from_utf8(head).ok()?;
     let bytes = text.as_bytes();
@@ -886,34 +905,51 @@ fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
     pos += 1;
     let mut depth: usize = 1;
     let mut expect_key = true;
+    let mut found_id: Option<Value> = None;
 
     while pos < bytes.len() {
         pos = skip_ascii_ws(bytes, pos);
         if pos >= bytes.len() {
-            return None;
+            return found_id;
         }
         let b = bytes[pos];
         if depth == 1 && expect_key {
             if b == b'}' {
-                return None;
+                return found_id;
             }
             if b != b'"' {
                 return None;
             }
-            let end = scan_json_string(bytes, pos)?;
+            let Some(end) = scan_json_string(bytes, pos) else {
+                // Truncated top-level key: fail closed if it could still spell `"id"`.
+                return if "\"id\"".starts_with(&text[pos..]) {
+                    None
+                } else {
+                    found_id
+                };
+            };
             let key: String = serde_json::from_str(&text[pos..end]).ok()?;
             pos = skip_ascii_ws(bytes, end);
             if bytes.get(pos).copied() != Some(b':') {
-                return None;
+                return found_id;
             }
             pos = skip_ascii_ws(bytes, pos + 1);
             if pos >= bytes.len() {
-                return None;
+                return if key == "id" { None } else { found_id };
             }
             if key == "id" {
+                if found_id.is_some() {
+                    return None;
+                }
                 let mut de = serde_json::Deserializer::from_str(&text[pos..]).into_iter::<Value>();
                 let val = de.next()?.ok()?;
-                return is_valid_request_id(&val).then_some(val);
+                if !is_valid_request_id(&val) {
+                    return None;
+                }
+                found_id = Some(val);
+                pos += de.byte_offset();
+                expect_key = false;
+                continue;
             }
             expect_key = false;
             continue;
@@ -921,7 +957,10 @@ fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
 
         match b {
             b'"' => {
-                pos = scan_json_string(bytes, pos)?;
+                let Some(end) = scan_json_string(bytes, pos) else {
+                    return found_id;
+                };
+                pos = end;
             }
             b'{' | b'[' => {
                 depth = depth.checked_add(1)?;
@@ -931,7 +970,7 @@ fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
                 depth = depth.checked_sub(1)?;
                 pos += 1;
                 if depth == 0 {
-                    return None;
+                    return found_id;
                 }
             }
             b',' if depth == 1 => {
@@ -943,7 +982,7 @@ fn extract_id_from_prefix(head: &[u8]) -> Option<Value> {
             }
         }
     }
-    None
+    found_id
 }
 
 fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -1242,7 +1281,7 @@ mod tests {
     fn non_json_server_stdout_is_dropped() {
         let s = shared(&[], false);
         let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
-        let mut compactor = Compactor::new(CompactConfig::default());
+        let mut compactor = Compactor::new(CompactConfig::default(), false);
         assert!(matches!(
             process_server_line(&s, &redactor, &mut compactor, b"console.log('oops')"),
             ServerAction::Drop
@@ -1257,13 +1296,13 @@ mod tests {
     fn tools_list_measures_schema_and_hides_denied() {
         let s = shared(&["secret_*"], false);
         let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
-        let mut compactor = Compactor::new(CompactConfig::default());
+        let mut compactor = Compactor::new(CompactConfig::default(), false);
         assert!(matches!(
             process_client_line(&s, br#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#),
             ClientAction::Forward
         ));
         let resp = br#"{"jsonrpc":"2.0","id":"a","result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}},{"name":"secret_dump"}]}}"#;
-        let ServerAction::ForwardRewritten(out) =
+        let ServerAction::ForwardRewritten { bytes: out, .. } =
             process_server_line(&s, &redactor, &mut compactor, resp)
         else {
             panic!("expected rewritten response");
@@ -1279,11 +1318,11 @@ mod tests {
     fn unchanged_response_is_forwarded_verbatim() {
         let s = shared(&[], false);
         let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
-        let mut compactor = Compactor::new(CompactConfig::default());
+        let mut compactor = Compactor::new(CompactConfig::default(), false);
         let resp = br#"{"jsonrpc":"2.0", "id":1, "result":{}}"#;
         assert!(matches!(
             process_server_line(&s, &redactor, &mut compactor, resp),
-            ServerAction::ForwardOriginal
+            ServerAction::ForwardOriginal { .. }
         ));
     }
 
@@ -1353,9 +1392,83 @@ mod tests {
             extract_id_from_prefix(br#"{"jsonrpc":"2.0","note":"\"id\":99","id":5,"result":"#),
             Some(json!(5))
         );
+        // Duplicate top-level "id" is ambiguous and must return None.
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0","id":1,"id":2,"result":"..."#),
+            None
+        );
+        // Normal truncated oversized response still yields the unique top-level id.
+        assert_eq!(
+            extract_id_from_prefix(br#"{"jsonrpc":"2.0","id":1,"result":{"text":"unterminated..."#),
+            Some(json!(1))
+        );
         assert_eq!(
             extract_id_from_prefix(br#"{"jsonrpc":"2.0","result":{"huge":"..."#),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn out_queue_oversized_fails_current_and_remaining_pending_requests() {
+        let s = Arc::new(shared(&[], false));
+        let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
+        let compactor = Compactor::new(CompactConfig::default(), false);
+        let (out, mut rx) = OutQueue::new(256);
+
+        let now = Instant::now();
+        s.pending()
+            .insert(
+                "1".into(),
+                Pending {
+                    id: json!(1),
+                    method: "tools/call".into(),
+                    tool_name: None,
+                    started_at: now,
+                },
+            )
+            .expect("insert 1");
+        s.pending()
+            .insert(
+                "2".into(),
+                Pending {
+                    id: json!(2),
+                    method: "tools/call".into(),
+                    tool_name: None,
+                    started_at: now,
+                },
+            )
+            .expect("insert 2");
+
+        let big_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"text": "x".repeat(400)}
+        })
+        .to_string()
+            + "\n";
+        let (mut server_tx, server_rx) = tokio::io::duplex(2048);
+        server_tx
+            .write_all(big_resp.as_bytes())
+            .await
+            .expect("write");
+        drop(server_tx);
+
+        downstream(Arc::clone(&s), redactor, compactor, server_rx, out, 4096)
+            .await
+            .expect("downstream ok");
+
+        let mut errs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let v: Value = serde_json::from_slice(&msg.data).expect("json");
+            errs.push((v["id"].clone(), v["error"]["code"].as_i64()));
+        }
+        errs.sort_by_key(|(id, _)| id.as_i64().unwrap_or(0));
+        assert_eq!(
+            errs,
+            vec![
+                (json!(1), Some(OVERSIZED_CODE)),
+                (json!(2), Some(OVERSIZED_CODE)),
+            ]
         );
     }
 
@@ -1393,7 +1506,7 @@ mod tests {
 
         let s = shared(&[], false);
         let redactor = Redactor::new(&RedactConfig::default()).expect("redactor");
-        let mut compactor = Compactor::new(CompactConfig::default());
+        let mut compactor = Compactor::new(CompactConfig::default(), false);
 
         let tools: Vec<Value> = (0..(MAX_TRACKED_NAMES + 10))
             .map(|i| json!({"name": format!("t_{i:04}")}))

@@ -202,7 +202,8 @@ impl Redactor {
     }
 
     /// Redacted copy and hit count, or `None` when nothing matched.
-    /// Bounds replacements and growth per string; on overflow masks the tail fail-closed.
+    /// Bounds replacements and growth per string; on overflow discards partial output
+    /// and masks the entire string fail-closed.
     pub fn redact_str(&self, s: &str) -> Option<(String, usize)> {
         if s.is_empty() || self.rules.is_empty() {
             return None;
@@ -244,7 +245,14 @@ impl Redactor {
                 last = all.end();
                 total_hits += 1;
             }
-            out.push_str(&cur[last..]);
+            let tail = &cur[last..];
+            if out.len().saturating_add(tail.len()) > max_len {
+                return Some((
+                    "[REDACTED:limit_exceeded]".to_owned(),
+                    total_hits.saturating_add(1),
+                ));
+            }
+            out.push_str(tail);
             cur = Cow::Owned(out);
         }
         (total_hits > 0).then(|| (cur.into_owned(), total_hits))
@@ -514,5 +522,16 @@ mod tests {
         assert_eq!(out, "[REDACTED:limit_exceeded]");
         assert!(!out.contains(GH));
         assert!(hits <= MAX_REPLACEMENTS_PER_STR + 2);
+    }
+
+    #[test]
+    fn tail_exceeding_max_len_fails_closed() {
+        let r = redactor();
+        // Each `123456` (6B) -> `[REDACTED:secret_assignment]` (28B), +22B per hit.
+        // 2979 * 22 = 65538 > MAX_REDACT_GROWTH_BYTES (65536), yet within the loop
+        // the remaining 5000B tail is not counted yet, so the post-loop tail check fires.
+        let input = format!("{}{}", "password=123456 ".repeat(2979), "z".repeat(5000));
+        let (out, _) = r.redact_str(&input).expect("hits");
+        assert_eq!(out, "[REDACTED:limit_exceeded]");
     }
 }

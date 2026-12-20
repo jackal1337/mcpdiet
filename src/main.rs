@@ -116,7 +116,7 @@ async fn run(cli: Cli) -> Result<u8> {
     let proxy = Proxy {
         firewall: Firewall::new(&cfg.firewall)?,
         redactor: Redactor::new(&cfg.redact)?,
-        compactor: Compactor::new(cfg.compact),
+        compactor: Compactor::new(cfg.compact, cli.dry_run),
         telemetry,
         config: cfg.proxy,
     };
