@@ -1,5 +1,7 @@
 # mcpdiet
 
+[![CI](https://github.com/jackal1337/mcpdiet/actions/workflows/ci.yml/badge.svg)](https://github.com/jackal1337/mcpdiet/actions/workflows/ci.yml)
+
 Single-binary Rust drop-in proxy for **stdio** MCP servers that measures token overhead, losslessly spills large tool outputs to disk, enforces a tool firewall with secret redaction, and serves an optional live SSE dashboard.
 
 <!-- ![mcpdiet dashboard](docs/dashboard.png) -->
