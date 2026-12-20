@@ -717,8 +717,8 @@ fn process_server_line(
     m.redactions += redactions as u64;
     m.spills += stats.spilled;
     m.minified += stats.minified;
-    m.schema.extend(schema);
-    m.hidden_tools.extend(hidden);
+    m.record_schema_entries(schema);
+    m.record_hidden_tools(hidden);
     if let Some(Pending {
         tool_name: Some(tool),
         started_at,

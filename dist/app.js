@@ -2,12 +2,34 @@
   "use strict";
 
   const MAX_EVENTS = 200;
+  const authToken = (function readInitialToken() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const tok = params.get("token");
+      if (tok) {
+        params.delete("token");
+        const nextSearch = params.toString();
+        const nextUrl =
+          window.location.pathname +
+          (nextSearch ? "?" + nextSearch : "") +
+          window.location.hash;
+        window.history.replaceState(null, "", nextUrl);
+        return tok;
+      }
+    } catch (_) {
+      // Ignore history/URL restrictions.
+    }
+    return null;
+  })();
+
   const state = {
     stats: null,
     events: [],
     filter: "all",
     activeEventId: null,
     statsTimer: null,
+    statsSeq: 0,
+    statsAbort: null,
   };
 
   const els = {
@@ -125,7 +147,10 @@
       return;
     }
 
-    const maxBefore = Math.max(1, ...tools.map((t) => t.tokens_before));
+    const maxBefore = tools.reduce(
+      (max, t) => (t.tokens_before > max ? t.tokens_before : max),
+      1
+    );
     for (const t of tools) {
       const row = el("div", "tool-row");
 
@@ -304,7 +329,11 @@
 
   function applyStats(data) {
     state.stats = data;
-    state.events = Array.isArray(data.events) ? data.events.slice(0, MAX_EVENTS) : [];
+    const snapEvents = Array.isArray(data.events) ? data.events : [];
+    const maxSnapId = snapEvents.reduce((max, ev) => (ev.id > max ? ev.id : max), 0);
+    // Preserve newer live SSE events that arrived while this /api/stats fetch was in flight.
+    const newerLive = state.events.filter((ev) => ev.id > maxSnapId);
+    state.events = newerLive.concat(snapEvents).slice(0, MAX_EVENTS);
     renderKpis(data);
     renderTools(data.tools || []);
     renderSchema(data.schema || [], data.schema_tokens || 0);
@@ -312,13 +341,38 @@
   }
 
   async function fetchStats() {
+    const seq = ++state.statsSeq;
+    if (state.statsAbort) {
+      state.statsAbort.abort();
+    }
+    const ctrl = new AbortController();
+    state.statsAbort = ctrl;
+    const headers = {};
+    if (authToken) {
+      headers["X-Mcpdiet-Token"] = authToken;
+    }
     try {
-      const resp = await fetch("/api/stats", { cache: "no-store" });
+      const resp = await fetch("/api/stats", {
+        cache: "no-store",
+        signal: ctrl.signal,
+        headers,
+      });
+      if (seq !== state.statsSeq) return;
+      if (resp.status === 401) {
+        setConnStatus("reconnecting", "Auth required");
+        return;
+      }
       if (!resp.ok) return;
       const data = await resp.json();
+      if (seq !== state.statsSeq) return;
       applyStats(data);
-    } catch (_) {
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
       // EventSource status handles disconnect feedback.
+    } finally {
+      if (state.statsAbort === ctrl) {
+        state.statsAbort = null;
+      }
     }
   }
 
@@ -331,7 +385,10 @@
   }
 
   function connectSse() {
-    const es = new EventSource("/api/events");
+    const sseUrl = authToken
+      ? "/api/events?token=" + encodeURIComponent(authToken)
+      : "/api/events";
+    const es = new EventSource(sseUrl);
     es.addEventListener("open", () => {
       setConnStatus("live", "Live");
     });

@@ -13,6 +13,9 @@ use tokio::sync::broadcast;
 
 pub const MAX_EVENTS: usize = 200;
 pub const MAX_PREVIEW_CHARS: usize = 2000;
+pub const MAX_TRACKED_NAMES: usize = 500;
+pub const MAX_NAME_CHARS: usize = 128;
+pub const OTHER_NAME: &str = "<other>";
 const BROADCAST_CAPACITY: usize = 256;
 
 /// Rough token estimate (~4 bytes per token for English text and JSON).
@@ -26,6 +29,14 @@ pub fn truncate_preview(text: &str, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         Some((idx, _)) => format!("{}… [truncated]", &text[..idx]),
         None => text.to_owned(),
+    }
+}
+
+/// Truncates a tool/schema name to at most `MAX_NAME_CHARS` Unicode scalar values.
+pub fn truncate_name(name: &str) -> String {
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((idx, _)) => name[..idx].to_owned(),
+        None => name.to_owned(),
     }
 }
 
@@ -140,12 +151,47 @@ pub struct StatsSnapshot {
 
 impl Metrics {
     pub fn record_tool(&mut self, tool: &str, before: u64, after: u64, latency: Duration) {
-        let stats = self.tools.entry(tool.to_owned()).or_default();
+        let key = bounded_map_key(&self.tools, tool);
+        let stats = self.tools.entry(key).or_default();
         stats.calls += 1;
         stats.tokens_before += before;
         stats.tokens_after += after;
         stats.latency_total += latency;
         stats.latency_max = stats.latency_max.max(latency);
+    }
+
+    pub fn record_schema(&mut self, tool: &str, tokens: u64) {
+        let key = bounded_map_key(&self.schema, tool);
+        if key == OTHER_NAME {
+            let entry = self.schema.entry(key).or_default();
+            *entry = entry.saturating_add(tokens);
+        } else {
+            self.schema.insert(key, tokens);
+        }
+    }
+
+    pub fn record_schema_entries(&mut self, entries: impl IntoIterator<Item = (String, u64)>) {
+        // Reset `<other>` bucket on each fresh `tools/list` snapshot so repeated lists don't double-count.
+        self.schema.remove(OTHER_NAME);
+        for (name, tokens) in entries {
+            self.record_schema(&name, tokens);
+        }
+    }
+
+    pub fn record_hidden_tools(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            let key = truncate_name(&name);
+            if self.hidden_tools.contains(&key) {
+                continue;
+            }
+            let unique_count =
+                self.hidden_tools.len() - usize::from(self.hidden_tools.contains(OTHER_NAME));
+            if unique_count < MAX_TRACKED_NAMES {
+                self.hidden_tools.insert(key);
+            } else {
+                self.hidden_tools.insert(OTHER_NAME.to_owned());
+            }
+        }
     }
 
     pub fn push_event(&mut self, mut event: CallEvent) -> CallEvent {
@@ -316,6 +362,19 @@ impl Telemetry {
     }
 }
 
+fn bounded_map_key<V>(map: &BTreeMap<String, V>, raw_name: &str) -> String {
+    let key = truncate_name(raw_name);
+    if map.contains_key(&key) {
+        return key;
+    }
+    let unique_count = map.len() - usize::from(map.contains_key(OTHER_NAME));
+    if unique_count < MAX_TRACKED_NAMES {
+        key
+    } else {
+        OTHER_NAME.to_owned()
+    }
+}
+
 fn percent(part: u64, total: u64) -> f64 {
     if total == 0 {
         return 0.0;
@@ -388,5 +447,30 @@ mod tests {
     fn truncate_preview_respects_utf8() {
         assert_eq!(truncate_preview("žluťoučký", 4), "žluť… [truncated]");
         assert_eq!(truncate_preview("short", 10), "short");
+    }
+
+    #[test]
+    fn tool_and_schema_maps_are_bounded_and_names_truncated() {
+        let mut m = Metrics::default();
+        let long_name = "ž".repeat(MAX_NAME_CHARS + 50);
+        m.record_tool(&long_name, 100, 50, Duration::from_millis(5));
+        m.record_schema(&long_name, 77);
+        let expected_name = "ž".repeat(MAX_NAME_CHARS);
+        assert!(m.tools.contains_key(&expected_name));
+        assert_eq!(m.schema.get(&expected_name), Some(&77));
+        assert!(m.tools.keys().all(|k| k.chars().count() <= MAX_NAME_CHARS));
+
+        // Fill up to MAX_TRACKED_NAMES unique names, then overflow into `<other>`.
+        let mut m2 = Metrics::default();
+        for i in 0..(MAX_TRACKED_NAMES + 25) {
+            let name = format!("tool_{i:04}");
+            m2.record_tool(&name, 10, 5, Duration::from_millis(1));
+            m2.record_schema(&name, 20);
+        }
+        assert_eq!(m2.tools.len(), MAX_TRACKED_NAMES + 1);
+        assert_eq!(m2.tools[OTHER_NAME].calls, 25);
+        assert_eq!(m2.tools[OTHER_NAME].tokens_before, 250);
+        assert_eq!(m2.schema.len(), MAX_TRACKED_NAMES + 1);
+        assert_eq!(m2.schema[OTHER_NAME], 500);
     }
 }

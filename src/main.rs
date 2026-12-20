@@ -95,11 +95,16 @@ async fn run(cli: Cli) -> Result<u8> {
     let (dashboard_shutdown, dashboard_task) = if let Some(addr) = cli.dashboard {
         let listener = web::bind(addr, &cfg.dashboard).await?;
         let bound = listener.local_addr().unwrap_or(addr);
-        info!("dashboard listening at http://{bound}");
+        if cfg.dashboard.has_token() {
+            info!("dashboard listening at http://{bound} (token auth enabled)");
+        } else {
+            info!("dashboard listening at http://{bound}");
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let dash_telemetry = telemetry.clone();
+        let dash_cfg = cfg.dashboard.clone();
         let handle = tokio::spawn(async move {
-            if let Err(e) = web::serve(listener, dash_telemetry, rx).await {
+            if let Err(e) = web::serve(listener, dash_telemetry, dash_cfg, rx).await {
                 warn!("dashboard exited: {e:#}");
             }
         });
