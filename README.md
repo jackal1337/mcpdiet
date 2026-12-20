@@ -4,7 +4,9 @@
 
 Single-binary Rust drop-in proxy for **stdio** MCP servers that measures token overhead, losslessly spills large tool outputs to disk, enforces a tool firewall with secret redaction, and serves an optional live SSE dashboard.
 
-<!-- ![mcpdiet dashboard](docs/dashboard.png) -->
+![mcpdiet dashboard](docs/dashboard.png)
+
+![Before/After diff modal](docs/diff-modal.png)
 
 ## Features
 
